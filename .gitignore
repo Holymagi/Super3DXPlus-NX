@@ -14,8 +14,13 @@
 *.map
 *.lst
 /platform/switch/build/
+/platform/switch/out/
+/platform/switch/.devkitpro/
+/platform/switch/sdcard/
 /platform/switch/icon.jpg
+/output-switch/
 /sd-card-update/
+/icon/
 
 # generated from the arcade's `main` by tools/gen_from_original.sh (tables, lists, the recompiled physics)
 /src/*db.h

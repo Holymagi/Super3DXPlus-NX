@@ -433,6 +433,10 @@ static int wide_pieces(const anm_rec *r, int sprite, int plain, wide_piece pc[WI
 void anm_draw_xf(int anim, int frame, float alpha, float dx, float dy, float zoom, const anm_swap *swap, int nswap) {
   anm_draw_xy(anim, frame, alpha, dx, dy, zoom, zoom, swap, nswap);
 }
+/* anm_tint: a colour change over every record drawn (c * mul + add, on the record's own), till set back with (1, 0) */
+static struct { float mul, add; } TINT = { 1.0f, 0.0f };
+void anm_tint(float mul, float add) { TINT.mul = mul, TINT.add = add; }
+
 
 void anm_draw_xy(int anim, int frame, float alpha, float dx, float dy, float sx, float sy, const anm_swap *swap,
                  int nswap) {
@@ -474,13 +478,13 @@ void anm_draw_xy(int anim, int frame, float alpha, float dx, float dy, float sx,
       glBlendFunc(GL_SRC_ALPHA, blend ? GL_ONE : GL_ONE_MINUS_SRC_ALPHA);
       glBlendEquation(blend == 2 ? GL_FUNC_REVERSE_SUBTRACT : GL_FUNC_ADD);
     }
-    glUniform4f(A.u_mul, r->mul[0] / 256.0f, r->mul[1] / 256.0f, r->mul[2] / 256.0f, a);
-    glUniform4f(A.u_add, r->add[0] / 255.0f, r->add[1] / 255.0f, r->add[2] / 255.0f, r->add[3] / 255.0f * alpha);
+    glUniform4f(A.u_mul, r->mul[0] / 256.0f * TINT.mul, r->mul[1] / 256.0f * TINT.mul, r->mul[2] / 256.0f * TINT.mul, a);
+    glUniform4f(A.u_add, r->add[0] / 255.0f + TINT.add, r->add[1] / 255.0f + TINT.add, r->add[2] / 255.0f + TINT.add, r->add[3] / 255.0f * alpha);
     glBindTexture(GL_TEXTURE_2D, tx);
     for (int p = 0; p < npc; ++p) {
       if (p && pc[p].f != pc[p - 1].f) {
-        glUniform4f(A.u_mul, r->mul[0] / 256.0f, r->mul[1] / 256.0f, r->mul[2] / 256.0f, a * pc[p].f);
-        glUniform4f(A.u_add, r->add[0] / 255.0f, r->add[1] / 255.0f, r->add[2] / 255.0f,
+        glUniform4f(A.u_mul, r->mul[0] / 256.0f * TINT.mul, r->mul[1] / 256.0f * TINT.mul, r->mul[2] / 256.0f * TINT.mul, a * pc[p].f);
+        glUniform4f(A.u_add, r->add[0] / 255.0f + TINT.add, r->add[1] / 255.0f + TINT.add, r->add[2] / 255.0f + TINT.add,
                     r->add[3] / 255.0f * alpha * pc[p].f);
       }
       float h = A.size[sprite][1], v[16];

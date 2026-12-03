@@ -79,6 +79,23 @@ def render_title_sprite(text, size=SIZE, spacing=SPACING):
     return _halo(m.resize((TITLE_W, TITLE_H), Image.LANCZOS))
 
 
+def render_title_centred(text, w, h, base, size=SIZE, spacing=SPACING):
+    """The title as a w x h sprite in the top bar's look, its letters centred across it and their baseline on row base (the pause
+    menu's "Paused", in place of the arcade's menu_p_topbar_mes_continue drawn by itself)."""
+    f = _font(size)
+    m = Image.new("L", (w * SS, h * SS), 0)
+    d = ImageDraw.Draw(m)
+    x = 0.0
+    for c in text:
+        d.text((x, base * SS), c, font=f, fill=255, anchor="ls")
+        x += f.getlength(c) + spacing * SS
+    box = m.getbbox()
+    if box:
+        shift = (w * SS - (box[2] - box[0])) // 2 - box[0]
+        m = m.transform(m.size, Image.AFFINE, (1, 0, -shift, 0, 1, 0))
+    return _halo(m.resize((w, h), Image.LANCZOS))
+
+
 def render_headline(text, size=SIZE, spacing=SPACING):
     """The title as an RGBA image: its letters and the red halo round them, PAD px of room on every side."""
     f = _font(size)

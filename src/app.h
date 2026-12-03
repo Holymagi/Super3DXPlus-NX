@@ -48,11 +48,26 @@ int app_fullscreen(void);
 void app_set_fullscreen(int on);
 void app_toggle_fullscreen(void);
 void app_window_row(int on);
+/* the PC player's ASPECT RATIO (menu.h MENU_ASPECT_*): FREE, the window's own shape; 4:3 or 16:9, the picture that shape in the window's middle, black bars
+ * round it. app_aspect_row(1) gives the display options the row; app_aspect is the choice now */
+void app_aspect_row(int on);
+int app_aspect(void);
+/* the macOS player's BACKGROUND LOADING: app_loader_row(1) gives the graphics options its row; app_loader_pref reads the saved choice (1 on) from a save folder, before the game starts */
+void app_loader_row(int on);
+int app_loader_pref(const char *dir);
+/* the Windows player's DEBUG OPTIONS rows: app_pc_row(1) gives them; app_pc_pref reads the saved GRAPHICS API, FRAME PACING and FRAME TIMING LOG
+ * (menu.h MENU_PC_API_*, MENU_PC_PACE_*, 0/1) from a save folder before the game starts; the pacing and the log apply at once (app_pc_pace, app_pc_log) */
+void app_pc_row(int on);
+void app_pc_api_set(int api); /* the GRAPHICS API set and saved (the player's fallback to D3D11 after a crash on Vulkan) */
+void app_pc_pref(const char *dir, int out[3]);
+int app_pc_pace(void);
+int app_pc_log(void);
 /* the Windows player's network options rows (ALLOW THROUGH FIREWALL, OPEN LOG FOLDER): app_firewall_row(1) gives the screen them */
 void app_firewall_row(int on);
 /* 1 while the race on screen is drawn with smooth motion (the picture blended between the physics' steps: a display that is not 60 Hz, a versus): the
  * platform should then show a frame every refresh of the display, not hold itself to 60 a second. */
 int app_smooth(void);
+int app_unsmooth_race(void);
 /* The screen's refresh in Hz where the platform knows it (the PC player, which shows its menus at 60 on a faster screen): smooth motion is chosen by it */
 void app_display_hz(float hz);
 /* 1: smooth motion in every race whatever the option says (the player cannot show the game at 60 on this screen) */
@@ -60,6 +75,8 @@ void app_force_smooth(int on);
 /* Android's 60 FPS LOCK (graphics screen): app_frame_lock_row(1) gives it the row; app_frame_lock() is 1 while it is on, the platform's to ask the system for a 60 Hz screen */
 void app_frame_lock_row(int on);
 int app_frame_lock(void);
+/* the refresh rate (Hz) the Android player asks the system to run the screen at for its window: 60 (the lock), 120 (smooth motion on), 0 (left to the system) */
+int app_frame_pref(void);
 /* the network options screen: the action it asks of the platform, once (1 allow through the firewall, 2 open the log folder, 3 the diagnostics text to the clipboard), and that text */
 int app_net_act(void);
 const char *app_net_diag(void);

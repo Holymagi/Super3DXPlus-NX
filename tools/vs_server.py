@@ -12,7 +12,7 @@ Protocol (UDP, little-endian), every datagram starts with b"WV", version 1, type
   2 LOBBY  s->c  u8 players, u8 your slot, u8 host slot, u8 ramp, u8 km, u32 race id,
                  then per player: u8 slot, u32 id, u8 status, char name[16], u8 n, profile[n]
   3 START  c->s  u8 ramp, u8 km, u8 song + 2 (the host's: the players in the lobby race,
-                 all with its BGM)
+                 all with its BGM; the ramp's bit 7 is the night, bit 6 TIME LIMIT off: passed on as they are)
   4 GO     s->c  u32 race id, u32 seed, u8 ramp, u8 km, u8 machines, u8 your PCB,
                  then per machine: u8 pcb, u32 id, char name[16], u8 n, profile[n];
                  then u8 song + 2 (0: none sent)

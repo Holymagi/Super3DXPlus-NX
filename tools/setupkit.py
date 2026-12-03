@@ -136,6 +136,85 @@ def find_game(path):
     return None
 
 
+ARCHIVES = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".xz")
+
+
+def _archive_in(path):
+    """the archive file the path is, or is inside of (Windows' File Explorer opens a ZIP like a folder: C:\\Downloads\\game.zip\\game), or None"""
+    p = os.path.abspath(os.path.expanduser(path))
+    while True:
+        if os.path.isfile(p) and p.lower().endswith(ARCHIVES):
+            return p
+        up = os.path.dirname(p)
+        if up == p:
+            return None
+        p = up
+
+
+def unzip_game(archive):
+    """a ZIP of the game extracted beside itself (its folder named after it), after asking; the folder, or None. Other archives: what to do."""
+    import shutil
+    import zipfile
+    say("\nThat is a compressed archive (%s), not a folder:\n    %s" % (os.path.splitext(archive)[1], archive))
+    if not archive.lower().endswith(".zip"):
+        say("The setup cannot open this kind of archive itself. Extract it first (7-Zip, WinRAR, or your system's own tool),")
+        say("then choose the extracted folder, the one with `main` and `data` inside.")
+        return None
+    try:
+        z = zipfile.ZipFile(archive)
+        members = z.infolist()
+        size = sum(m.file_size for m in members)
+    except (zipfile.BadZipFile, OSError) as e:
+        say("It could not be read as a ZIP (%s). Extract it with another tool, then choose the extracted folder." % e)
+        return None
+    dest = os.path.splitext(archive)[0]
+    if os.path.isdir(dest) and find_game(dest):
+        say("It is already extracted here, so I will use that:\n    " + dest)
+        return find_game(dest)
+    free = shutil.disk_usage(os.path.dirname(archive)).free
+    say("The setup needs it extracted. Extracting it takes %.1f GB next to the ZIP, in:\n    %s" % (size / 1e9, dest))
+    if free < size + 2e9:
+        say("There is not enough free space there (%.1f GB free). Free some space, or extract it somewhere else yourself." % (free / 1e9))
+        return None
+    if not yes("Extract it now?"):
+        say("Then extract it yourself (right-click it, Extract All...), and choose the extracted folder.")
+        return None
+    root = os.path.realpath(dest)
+    done = 0
+    for m in members:  # (each name kept inside the folder: a ZIP's ../ or absolute names are refused)
+        target = os.path.realpath(os.path.join(dest, m.filename))
+        if os.path.commonpath([root, target]) != root:
+            say("The ZIP holds a file outside its own folder (%s): it was not extracted. Extract it with another tool." % m.filename)
+            return None
+    for i, m in enumerate(members):
+        z.extract(m, dest)
+        done += m.file_size
+        if i % 200 == 0 or i == len(members) - 1:
+            print("\r  extracting... %3d%%" % (100 * done // max(size, 1)), end="", flush=True)
+    say("")
+    game = find_game(dest)
+    if not game:
+        say("Extracted, but there is no `main` file and `data` folder in it. Is it the right ZIP?")
+    return game
+
+
+def game_from(path):
+    """find_game for what the player gave: a folder, or a ZIP of the game (extracted after asking, issue 62)"""
+    game = find_game(path) if path else None
+    if game:
+        return game
+    arc = _archive_in(path) if path else None
+    if arc:
+        return unzip_game(arc)
+    if path and os.path.isdir(path):  # (a folder holding the ZIP)
+        zips = [f for f in os.listdir(path) if f.lower().endswith(ARCHIVES)]
+        if len(zips) == 1:
+            return unzip_game(os.path.join(path, zips[0]))
+        if zips:
+            say("\nThat folder holds compressed archives (%s). Extract the game's, then choose the extracted folder." % ", ".join(zips[:4]))
+    return None
+
+
 def browse_folder():
     try:
         import tkinter
@@ -182,5 +261,5 @@ def choose_build(what):
             a = ask("Paste the game folder here, or press Enter to browse (q to quit): ")
             if a.lower() == "q":
                 return None
-            game = find_game(a or browse_folder() or "")
+            game = game_from(a or browse_folder() or "")
     return folder, info, game

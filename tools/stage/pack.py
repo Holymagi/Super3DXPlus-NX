@@ -138,6 +138,7 @@ BAYER8 = (np.array([[0, 32, 8, 40, 2, 34, 10, 42], [48, 16, 56, 24, 50, 18, 58, 
                     [60, 28, 52, 20, 62, 30, 54, 22], [3, 35, 11, 43, 1, 33, 9, 41], [51, 19, 59, 27, 49, 17, 57, 25],
                     [15, 47, 7, 39, 13, 45, 5, 37], [63, 31, 55, 23, 61, 29, 53, 21]], dtype=np.float32) + 0.5) / 64.0
 DITHER = False  # --dither: the skies (gradients, which band in 16 bits without it)
+RGBA8 = False  # --rgba8: every texture at 8 bits a channel (WPK_RGBA8), neither banded nor dithered (the skies: 16 bits banded them, the dither that followed showed)
 
 
 def quant(a, channel, bits, dither):
@@ -172,6 +173,8 @@ def encode16(im, max_size, dither=False):
         al = np.full(a.shape[:2], 255, dtype=np.uint16)
     else:
         al = a[..., 3]
+    if RGBA8 and not TEX_ASTC:
+        return w, h, 16, np.dstack([a[..., 0], a[..., 1], a[..., 2], al]).astype(np.uint8).tobytes()
     amin = int(al.min())
     if amin == 255:
         px = (quant(a, 0, 5, d) << 11) | (quant(a, 1, 6, d) << 5) | quant(a, 2, 5, d)
@@ -462,6 +465,10 @@ def collect(paths, library, max_tex, places=(), swaps=None, shade=False, keep=No
                 if obj not in objects:
                     objects.append(obj)
                 g = OBJECTS + objects.index(obj)
+            if BLOCKS and g in (1, 2):  # (the buildings: by their arcade block, split_by_chunk)
+                blk = next((n for n in m.get("path", ()) if n and n.startswith("BLOCK")), None)
+                if blk is not None:
+                    _BLOCK_OF[id(vert)] = _BLOCK_IDS.setdefault((path, blk), len(_BLOCK_IDS))
             meshes.append((g, name, flags, vert, m["tris"], mat))
     return textures, [n for n in order if textures[n] is not None], meshes, objects
 
@@ -503,13 +510,26 @@ def fully_opaque(m):
     return im is not None and im.getchannel("A").getextrema()[0] == 255
 
 
+# --blocks (the maps): the buildings (the short and long range groups) chunked by the arcade's own blocks, not the grid. clMap::exec (0x893c05c) keeps a
+# block (an IGB node named BLOCK*, clMap::clModel::setupBlock: its world bound's middle and radius) while its middle is within the range plus its radius,
+# so a block 1 to 1.7 km across is drawn whole once any of it is in reach; the grid's 400 m cells dropped the far part of one already in reach: the
+# buildings across the water at Higashi-Ogishima and Osaka's river stood missing until the car came close (issue 70). Ground stays on the grid.
+BLOCKS = False
+_BLOCK_OF = {}   # id(the mesh's vertex array) -> its block's index
+_BLOCK_IDS = {}  # (file, block name) -> index
+BLOCK_KEY = 1000000000  # (a block's cell: (group, BLOCK_KEY + index, 0), apart from the grid's)
+
+
 def split_by_chunk(meshes, chunk):
     """Assign each triangle to the chunk containing its centroid (chunk 0: one chunk per group,
-    for a model such as a car that is drawn whole)."""
+    for a model such as a car that is drawn whole); with BLOCKS, a building in an arcade block to that block's chunk."""
     cells = defaultdict(list)
     for group, name, flags, vert, tris, mat in meshes:
         if chunk <= 0:
             cells[(group, 0, 0)].append((name, flags, vert, tris, mat))
+            continue
+        if BLOCKS and id(vert) in _BLOCK_OF:
+            cells[(group, BLOCK_KEY + _BLOCK_OF[id(vert)], 0)].append((name, flags, vert, tris, mat))
             continue
         cent = vert["pos"][tris].mean(axis=1)
         key = np.floor(cent[:, [0, 2]] / chunk).astype(np.int64)
@@ -640,17 +660,21 @@ def main():
     ap.add_argument("--shade", action="store_true", help="bake sky light from the normals")
     ap.add_argument("--lit", action="store_true", help="keep normals and car programs for the renderer's lighting (WPK3)")
     ap.add_argument("--dither", action="store_true", help="dither the 16-bit textures (the skies)")
+    ap.add_argument("--rgba8", action="store_true", help="every texture at 8 bits a channel (WPK_RGBA8): a sky's smooth gradients")
     ap.add_argument("--solid-opaque", action="store_true",
                     help="draw blended meshes whose texture and vertex colours are fully opaque with the solid ones")
     ap.add_argument("--shadow", help="a car's shadow volume IGB, kept as the shadow group")
     ap.add_argument("--textures")
     ap.add_argument("--place", nargs=2, action="append", default=[], metavar=("MODEL", "PLACEMENTS"))
     ap.add_argument("--chunk", type=float, default=4000.0, help="0: one chunk per group")
+    ap.add_argument("--blocks", action="store_true", help="the buildings chunked by the arcade's blocks (BLOCK* nodes), as clMap::exec culls them")
     ap.add_argument("--max-tex", type=int, default=512)
     ap.add_argument("--max-tex-build", type=int, default=256, help="for --short/--long textures not used by the ground")
     a = ap.parse_intermixed_args()
-    global DITHER
+    global DITHER, BLOCKS, RGBA8
     DITHER = a.dither
+    RGBA8 = a.rgba8
+    BLOCKS = a.blocks
     library = load_library(a.textures) if a.textures else None
     cubes = load_cubes(a.textures) if a.textures and not a.lit else None
     cube_order = []

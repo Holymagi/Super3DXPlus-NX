@@ -36,16 +36,39 @@ import scene
 from igb import IGB
 
 TABLES = (("TA", A(0x93e3bc0), 12), ("TEN", A(0x940ccc0), 10), ("VS", A(0x93fa400), 9))
+ST_CARDS = 110  # the story's (clThread_5_2_EnemySelect::run): episodes 0..99, then the second round's ten (101..110) at 100 + n % 10
+
+
+def story_base(elf):
+    """the story's stMiniatureCourseData table (Japan 0x97739a0, Export 0x97849a0: in the initialised data): found by its first card's marks,
+    the only pointer to st/cs_sk_st_01_macula.igb (+8 in the row), so no address table is needed"""
+    d = elf.d
+    s = d.find(b"st/cs_sk_st_01_macula.igb\0")
+    if s < 0:
+        return None
+    def va_of(o):
+        for t, off, va, pa, fs, ms, fl, al in elf.segs:
+            if t == 1 and off <= o < off + fs:
+                return va + o - off
+    target = struct.pack("<I", va_of(s))
+    hits = []
+    o = d.find(target)
+    while o >= 0:
+        hits.append(va_of(o))
+        o = d.find(target, o + 1)
+    return hits[0] - 8 if len(hits) == 1 else None
 
 
 FOV_TIGHT = 0.5235988  # 0x3f060a92: 30 degrees across
 FOV_WIDE = 1.2740903   # 0x3fa31564: 73 degrees across
 
 
-def fov_of(row):
+def fov_of(row, tag):
     """clMiniatureCourse::update's projection, by the kind init gives the map from its name's first two letters (sk 1, nk 2, ok 3, fo 4, hn 5):
-    30 degrees across for kinds 1 and 4 (Tokyo's, Fukuoka's), 73 for the others (Nagoya's, Osaka's, Hakone's); 5 to 20000, 4:3"""
-    return FOV_TIGHT if row[0][:2] in ("sk", "fo") else FOV_WIDE
+    30 degrees across for kinds 1 and 4 (Tokyo's, Fukuoka's), 73 for the others (Nagoya's, Osaka's, Hakone's); 5 to 20000, 4:3.
+    The story's rival select (clThread_5_2_EnemySelect::yield, 0x8839f80) calls update with its bool set: 30 degrees whatever the map,
+    its cameras placed for that (at 73 the other cities' maps were drawn small and off to one side)"""
+    return FOV_TIGHT if tag == "ST" or row[0][:2] in ("sk", "fo") else FOV_WIDE
 
 
 def has_miniature(r):
@@ -123,6 +146,10 @@ def main():
     elf = Elf(os.path.join(root, "main"))
     cdir = os.path.join(root, "data/menu3d/course")
     tables = [(tag, course_data(elf, base, n)) for tag, base, n in TABLES]
+    sb = story_base(elf)
+    tables.append(("ST", course_data(elf, sb, ST_CARDS) if sb else []))  # (none found: an empty table, the story select without its map)
+    if not sb:
+        print("pack_mini: the story's miniature table was not found: no map on the story's rival select")
     files = []  # object k: an IGB under data/menu3d/course
     for _, rows in tables:
         for r in rows:
@@ -177,7 +204,7 @@ def main():
         h.write("enum { MINI_OBJECTS = %d };\n" % len(files))
         h.write("#define MINI_FRAMES %d /* the longest sequence at 60 Hz (each card's own length is gframes / rframes) */\n" % max_frames)
         h.write("typedef struct {\n  unsigned char on;                /* a card with a miniature (else all 0) */\n"
-                "  unsigned char map, course, macula, gradation, runlight; /* objects */\n"
+                "  unsigned short map, course, macula, gradation, runlight; /* objects (past 255 with the story's cards) */\n"
                 "  unsigned short gframes, rframes; /* the gradation's and the run light's sequences in 60 Hz frames (they loop) */\n"
                 "  float fov;                       /* the projection's angle across, radians (a 4:3 view) */\n"
                 "  float eye[3], at[3];\n  float uv[MINI_FRAMES];         /* the gradation's texture u */\n"
@@ -185,9 +212,12 @@ def main():
         for tag, rows in tables:
             h.write("/* stMiniatureCourseData %s */\n" % {"TA": "A(0x93e3bc0), the time attack's",
                                                        "TEN": "A(0x940ccc0), the 10-in-a-row's",
-                                                       "VS": "A(0x93fa400), the versus area vote's"}[tag])
+                                                       "VS": "A(0x93fa400), the versus area vote's",
+                                                       "ST": "the story's (pack_mini.py story_base): by episode"}[tag])
             h.write("#define MINI_%s_CARDS %d\n" % (tag, len(rows)))
-            h.write("static const mini_course MINI_%s[MINI_%s_CARDS] = {\n" % (tag, tag))
+            h.write("static const mini_course MINI_%s[MINI_%s_CARDS > 0 ? MINI_%s_CARDS : 1] = {\n" % (tag, tag, tag))
+            if not rows:
+                h.write("  { 0 },\n")
             for k, r in enumerate(rows):
                 if not has_miniature(r):
                     h.write("  { 0 }, /* card %d: %s, no miniature */\n" % (k, r[0]))
@@ -198,7 +228,7 @@ def main():
                 uv = sample(gra[0], gra[1][:, :1], gf)[:, 0]
                 pos = sample(run[0], run[1], rf)
                 h.write("  { 1, %d, %d, %d, %d, %d, %d, %d, %.7ff, /* card %d: %s %s %s %s %s */\n" % (
-                    files.index(r[0]), files.index(r[1]), files.index(r[2]), files.index(r[3]), files.index(r[4]), gf, rf, fov_of(r), k,
+                    files.index(r[0]), files.index(r[1]), files.index(r[2]), files.index(r[3]), files.index(r[4]), gf, rf, fov_of(r, tag), k,
                     r[0], r[1], r[2], r[3], r[4]))
                 h.write("    { %.4ff, %.4ff, %.4ff }, { %.4ff, %.4ff, %.4ff }, /* %s, %s */\n" % (*eye, *at, r[6], r[7]))
                 h.write("    {" + ",".join(" %.4ff" % u for u in uv) + " },\n")

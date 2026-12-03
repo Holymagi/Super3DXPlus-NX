@@ -4,7 +4,6 @@
  * broadcast). */
 #include "vs_host.h"
 
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,7 +44,10 @@ static struct {
   /* the races' machines (by PCB) as the players' ids, the newest RACES */
   uint32_t race[RACES], machine[RACES][NET_PLAYERS];
   int machines[RACES];
+  int solo; /* (FREE DRIVE: a race of the host's machine alone) */
 } H = { .fd = NET_NOFD };
+
+void vs_host_solo(int on) { H.solo = on != 0; }
 
 static void put32(unsigned char *p, uint32_t v) {
   p[0] = (unsigned char)v, p[1] = (unsigned char)(v >> 8), p[2] = (unsigned char)(v >> 16), p[3] = (unsigned char)(v >> 24);
@@ -184,7 +186,7 @@ static void got(const unsigned char *b, int len, const addr *from, double now, c
     return;
   }
   case START: {
-    if (i != 0 || len < 2 || H.n < 2) return;
+    if (i != 0 || len < 2 || H.n < (H.solo ? 1 : 2)) return;
     H.ramp = p[0], H.km = p[1];
     H.song = len >= 3 ? p[2] : 0;
     H.race_id = H.race_id + 1 ? H.race_id + 1 : 1;
@@ -231,29 +233,21 @@ static void got(const unsigned char *b, int len, const addr *from, double now, c
 
 int vs_host_open(uint32_t owner, int online) {
   vs_host_close();
-  if (net_sock_init() != 0) {
-    fprintf(stderr, "versus: host net_sock_init() failed\n");
-    return -1;
-  }
+  if (net_sock_init() != 0) return -1;
   /* the first free port of the usual ones (a port a stale process holds is passed over), else any the system gives; the port is exclusive, so a
    * second socket can never share it and take the packets */
   net_fd fd = NET_NOFD;
   int port = 0;
-  int last_errno = 0;
   /* an online game takes a random high port first: scanners look at the usual one, and the room code carries the port anyway */
   int tries = NET_PORT_TRIES + (online ? 20 : 0);
   for (int t = 0; t <= tries; ++t) {
-    int want = online && t < 20 ? 20000 + (int)(net_random32() % 40000) : t - (online ? 20 : 0) < NET_PORT_TRIES ? NET_PORT + t - (online ? 20 : 0) : 0;
     fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (!net_fd_ok(fd)) {
-      last_errno = errno;
-      fprintf(stderr, "versus: host socket() failed (try %d, want %d, errno %d: %s)\n", t, want, last_errno, strerror(last_errno));
-      return -1;
-    }
+    if (!net_fd_ok(fd)) return -1;
     net_fd_exclusive(fd);
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
+    int want = online && t < 20 ? 20000 + (int)(net_random32() % 40000) : t - (online ? 20 : 0) < NET_PORT_TRIES ? NET_PORT + t - (online ? 20 : 0) : 0;
     a.sin_port = htons((uint16_t)want);
     a.sin_addr.s_addr = htonl(INADDR_ANY);
     if (bind(fd, (struct sockaddr *)&a, sizeof a) == 0) {
@@ -262,15 +256,10 @@ int vs_host_open(uint32_t owner, int online) {
       port = ntohs(a.sin_port);
       break;
     }
-    last_errno = errno;
-    fprintf(stderr, "versus: host bind(%d) failed (errno %d: %s)\n", want, last_errno, strerror(last_errno));
     net_fd_close(fd);
     fd = NET_NOFD;
   }
-  if (!net_fd_ok(fd)) {
-    fprintf(stderr, "versus: host found no free port in %d tries (last errno %d: %s)\n", tries + 1, last_errno, strerror(last_errno));
-    return -1;
-  }
+  if (!net_fd_ok(fd)) return -1;
   net_fd_nonblock(fd);
   memset(&H, 0, sizeof H);
   H.port = port;

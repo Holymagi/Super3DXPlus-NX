@@ -10,10 +10,11 @@ uint8_t *rc_mem;
 uint8_t rc_low[0x10000];
 uint32_t rc_heap_next = RC_HEAP_BASE;
 uint32_t rc_rand_seed;
-char rc_last_path[128];
 void (*rc_on_hook)(uint32_t at);
 int (*rc_on_other_setup)(uint32_t slot, uint32_t car_type);
 void (*rc_on_other_free)(uint32_t slot);
+int (*rc_on_oncomer_setup)(uint32_t id, uint32_t car_type);
+void (*rc_on_oncomer_free)(uint32_t id);
 uint32_t rc_link_pcb, rc_link_tx, rc_link_rx;
 void (*rc_on_link_receive)(void);
 void (*rc_on_link_send)(void);
@@ -27,7 +28,7 @@ void rc_fail(const char *msg) {
 }
 
 void rc_fail_addr(const char *msg, uint32_t a) {
-  fprintf(stderr, "rc: %s %#x (last_path=%s, esp=%#x)\n", msg, a, rc_last_path, esp);
+  fprintf(stderr, "rc: %s %#x\n", msg, a);
   abort();
 }
 
@@ -55,6 +56,8 @@ const char *rc_config_dir;
 static int rc_space_c(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
 static FILE *rc_files[4];
 
+char rc_last_path[128];
+
 uint32_t rc_fopen(uint32_t path) {
   /* data/carconfig (the loaders) and data/rtmovie (the realtime movies), under rc_config_dir */
   static const char *const prefix[] = { "data/carconfig/", "data/rtmovie/", "data/cutin/" };
@@ -71,7 +74,7 @@ uint32_t rc_fopen(uint32_t path) {
   for (uint32_t k = 0; k < 4; ++k)
     if (!rc_files[k]) {
       rc_files[k] = fopen(full, "rb");
-      fprintf(stderr, "rc_fopen %s: %s\n", full, rc_files[k] ? "ok" : "missing");
+      if (getenv("RC_TRACE_FILES")) fprintf(stderr, "rc_fopen %s: %s\n", full, rc_files[k] ? "ok" : "missing");
       return rc_files[k] ? k + 1 : 0;
     }
   return 0;
@@ -149,7 +152,7 @@ uint32_t rc_sprintf(uint32_t buf, uint32_t fmt, uint32_t args) {
 }
 
 /* yt::SCarryover's file (/tmp/ytCarryover.txt: CSeq::End saves what a story race hands the next
-- one, CSeq::Init loads it for a series that carries over), kept in memory as handle 5 */
+ * one, CSeq::Init loads it for a series that carries over), kept in memory as handle 5 */
 #define RC_CARRY 5u
 static char rc_carry[4096];
 static size_t rc_carry_len, rc_carry_at;
@@ -315,7 +318,7 @@ int rc_strcmp(const char *a, const char *b) {
 }
 
 /* std::wstring::compare(const wchar_t *) of libstdc++'s wstring (its characters at the pointer
-- it holds, their count 12 bytes before them; 4-byte wchar_t) */
+ * it holds, their count 12 bytes before them; 4-byte wchar_t) */
 uint32_t rc_wcompare(uint32_t str, uint32_t s) {
   uint32_t p = M32(str), n = M32(p - 12), on = 0;
   while (M32(s + 4 * on)) on++;

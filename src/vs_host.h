@@ -15,5 +15,7 @@ int vs_host_is_open(void);
 int vs_host_port(void);
 /* serve what has arrived; `name`: the game's name in the LAN's answers */
 void vs_host_poll(double now, const char *name);
+/* FREE DRIVE: the host starts a race of its own machine alone (on 1) */
+void vs_host_solo(int on);
 
 #endif

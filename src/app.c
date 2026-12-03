@@ -2,6 +2,7 @@
 #include "bind.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -15,6 +16,9 @@
 #undef near
 #include <sys/stat.h>
 #include <time.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -39,6 +43,8 @@
 #include "hud.h"
 #include "lights.h"
 #include "spark.h"
+#include "stagefx.h"
+#include "trail.h"
 #include "mathx.h"
 #include "menu.h"
 #include "minicourse.h"
@@ -230,6 +236,7 @@ static struct {
   wpk_scene mini;
   unsigned char mini_visible[MINI_OBJECTS];
   const mini_course *mini_shown; /* the card it shows (NULL off the course selects) */
+  int mini_objects;              /* the pack's objects (minicourse.names' lines) */
   float mini_from[2][3];         /* the camera and aim it moves from */
   int mini_move, mini_frame;
   car_state car;
@@ -356,6 +363,11 @@ static struct {
   /* the race loaded: frames waited for the others', the machines (by PCB) seen loaded */
   int vs_wait, vs_seen_loaded;
   net_go vs_go;
+  int vs_timer_off; /* the versus host's TIME LIMIT off (its GO's ramp, bit 6) */
+  float range_base[3]; /* the maps' draw ranges for this player (render_params.range) at DRAW DISTANCE's ARCADE */
+  float view_far;      /* the race view's far plane (20000, the arcade's, times DRAW DISTANCE's MENU_FAR_K) */
+  int restart;      /* the pause menu's RESTART: menu_frame starts the race again without the menus */
+  int bgm_gap;      /* frames app_bgm gives no song (a restart: the race's song from its start) */
   int vs_race;
   int vs_song;      /* the host's: its song for everyone's race */
   int vs_closed;    /* a race's frames since the host closed the game (or went quiet): its notice */
@@ -406,7 +418,7 @@ static const float START[CAR_COURSES][3] = {
 };
 
 /* the build, for telling the pushes apart in perf.log */
-#define PORT_BUILD "push164"
+#define PORT_BUILD PORT_VERSION /* (menu.h) */
 #define PHONE_TRAFFIC_FAR 3000.0f /* an iPhone draws the traffic this near (0.1 m, as G.rp.range) */
 
 /* the app's resident memory in MB (iOS 6 warns the app around 300 to 400 on the iPad 3) */
@@ -477,6 +489,16 @@ static void perf_frame(float dt, int steps, double phys, double render, int warm
   /* 1080p at 60 before any effect: over 3 of 120 frames missing their vsync (a
    * chunk's first draw aside) gives up the next of render_hq's costs; 1200 frames without a
    * miss take one back, unless the level above missed again soon after its last return */
+  { /* test: MT3DX_HQ_STEP=<s>:<level> render_hq's level set at the race's second s, as the frame rate's governor would (what changes with it) */
+    static float at = -2.0f;
+    static int lv;
+    if (at == -2.0f) at = getenv("MT3DX_HQ_STEP") && sscanf(getenv("MT3DX_HQ_STEP"), "%f:%d", &at, &lv) == 2 ? at : -1.0f;
+    if (at >= 0.0f && G.race_time >= at) {
+      G.gov_level = G.gov_floor = render_hq_level(lv);
+      fprintf(stderr, "test: render_hq level %d at %.1f s\n", G.gov_level, (double)G.race_time);
+      at = -1.0f;
+    }
+  }
   if (G.console) {
     G.gov_slow += dt > 1.25f / 60.0f && !rp->new_chunks && !warmed;
     if (G.gov_since_up) G.gov_since_up++; /* (0: never went up) */
@@ -569,6 +591,28 @@ static int same_name(const char *a, const char *b) {
     if (*q == ':') b = q + 1;
   while (*a && *a == *b) a++, b++;
   return *a == *b;
+}
+
+/* Hakone's arrow boards (hk_coursearrow_distribution.igb, hk_for and hk_back): no movie processor as the other maps' boards have
+ * (tools/stage/pack.py's flipbook), but an igTransformSequence1_5 on the texture matrix, the same for both: 30 keys, each value held
+ * from 0.1 s x k to the next (0.0833 s in, then the step), a loop of 1.5 s. Each moves the board's UV window (u 0..0.5, v 0.75..1:
+ * the sheet's top left cell, every chevron dim) to one of the sheet's 2 x 4 cells, where one chevron is lit; without it the boards
+ * showed that dim cell only, drawn additive (SRC_ALPHA, ONE), hard to see. The keys' 0.1 s a step was far too fast against the
+ * arcade (by eye: its own times, in ns as the miniature course's, which play right): played at half that, 0.2 s a step, a 3 s loop;
+ * MT3DX_HK_ARROW_SPEED (a multiple of the keys' rate, 0.5 by default) to try others. */
+static void hk_arrow_uv(float t, float *u, float *v) {
+  static const signed char KEY[15][2] = { { 0, 0 }, { 0, -1 }, { 0, -2 }, { 0, -3 }, { 2, 0 }, { 2, -1 }, { 0, -3 }, { 2, 0 },
+                                          { 2, -1 }, { 0, -3 }, { 2, 0 }, { 2, -1 }, { 2, -2 }, { 2, -3 }, { 0, 0 } }; /* (u, v) x 0.25 */
+  static float speed = -1.0f;
+  if (speed < 0) {
+    const char *e = getenv("MT3DX_HK_ARROW_SPEED");
+    speed = e && atof(e) > 0.01 ? (float)atof(e) : 0.5f;
+    fprintf(stderr, "Hakone's arrow boards: their chase at %.2f x the keys' rate (%.2f s a step)\n", speed, 0.1f / speed);
+  }
+  int k = (int)(fmodf(t < 0 ? 0 : t * speed, 1.5f) * 10.0f);
+  k = k < 0 ? 0 : k > 14 ? 14 : k;
+  *u = (float)KEY[k][0] * 0.25f;
+  *v = (float)KEY[k][1] * 0.25f;
 }
 
 static void load_pause(void);
@@ -685,86 +729,432 @@ static int track_open(int city, int zone) {
  * which a run places behind when it is slower. ---- */
 #define RANKING_TOP_MS 599999
 
-/* save_dir/records<n> (save n's): a line with the player's best on each course (ms, 0 = none), then a line
- * "car <course> <pack> <ms>" for each car type's best on a course */
+/* ---- The records files (the player's bests of a save, the machine ranking's runs) are kept in save_dir/records/, not as lines of text a text editor can change: each is packed
+ * (zlib), then run through a stream that depends on a number of its own, with its length and a check of its contents in front. A file that has been changed, by hand or by a
+ * bad copy, does not unpack, and is left out whole. This is to keep a time from being typed in, not a lock: the code is open, and a determined hand can make a file the same
+ * way. The first start of this build reads the plain files of the builds before (save_dir/records<n> and save_dir/ranking) once and keeps them where they are, unused. ---- */
+#define REC_KEY 0x5c3a91d7e2b84f16ULL
+#define REC_MAX_BYTES (2L << 20)
+#define REC_MAX_TEXT (4L << 20)
+static const unsigned char MAGIC_RANK[4] = { 'S', 'R', 'K', 1 }; /* the machine ranking's runs: the own file and the ones that are shared */
+static const unsigned char MAGIC_CARD[4] = { 'S', 'P', 'B', 1 }; /* a save's bests: its own, never merged */
+
+static uint64_t rec_next(uint64_t *s) {
+  *s ^= *s >> 12, *s ^= *s << 25, *s ^= *s >> 27;
+  return *s * 0x2545F4914F6CDD1DULL;
+}
+
+static void rec_stream(uint32_t salt, unsigned char *p, size_t n) {
+  uint64_t s = REC_KEY ^ (((uint64_t)salt << 29) | salt);
+  uint64_t w = 0;
+  if (!s) s = 1;
+  for (size_t i = 0; i < n; ++i) {
+    if ((i & 7) == 0) w = rec_next(&s);
+    p[i] ^= (unsigned char)(w >> ((i & 7) * 8));
+  }
+}
+
+static uint64_t rec_hash(const unsigned char *p, size_t n) {
+  uint64_t h = 0xcbf29ce484222325ULL ^ REC_KEY;
+  for (size_t i = 0; i < n; ++i) h = (h ^ p[i]) * 0x100000001b3ULL;
+  return h;
+}
+
+/* text -> the file's bytes (the caller frees), NULL if it could not be made */
+static unsigned char *rec_pack(const unsigned char magic[4], const char *text, size_t n, size_t *olen) {
+  uLongf cl = compressBound((uLong)n);
+  unsigned char *c = malloc(cl + 1), *out = NULL;
+  if (!c) return NULL;
+  if (compress2(c, &cl, (const Bytef *)text, (uLong)n, 9) != Z_OK) {
+    free(c);
+    return NULL;
+  }
+  size_t body = 12 + cl;
+  out = malloc(4 + 4 + body);
+  if (out) {
+    static uint32_t bump;
+    uint32_t salt = (uint32_t)time(NULL) * 2654435761u + (uint32_t)(uintptr_t)out + 40503u * ++bump;
+    uint64_t chk = rec_hash((const unsigned char *)text, n);
+    memcpy(out, magic, 4);
+    for (int i = 0; i < 4; ++i) out[4 + i] = (unsigned char)(salt >> (8 * i));
+    for (int i = 0; i < 4; ++i) out[8 + i] = (unsigned char)((uint32_t)n >> (8 * i));
+    for (int i = 0; i < 8; ++i) out[12 + i] = (unsigned char)(chk >> (8 * i));
+    memcpy(out + 20, c, cl);
+    rec_stream(salt, out + 8, body);
+    *olen = 8 + body;
+  }
+  free(c);
+  return out;
+}
+
+/* a file's bytes -> its text (NUL-ended; the caller frees), NULL if it is not one or has been changed */
+static char *rec_unpack(const unsigned char magic[4], const unsigned char *buf, size_t n, size_t *tlen) {
+  if (n < 20 || memcmp(buf, magic, 4)) return NULL;
+  uint32_t salt = 0;
+  for (int i = 0; i < 4; ++i) salt |= (uint32_t)buf[4 + i] << (8 * i);
+  unsigned char *body = malloc(n - 8);
+  if (!body) return NULL;
+  memcpy(body, buf + 8, n - 8);
+  rec_stream(salt, body, n - 8);
+  uint32_t len = 0;
+  uint64_t chk = 0;
+  for (int i = 0; i < 4; ++i) len |= (uint32_t)body[i] << (8 * i);
+  for (int i = 0; i < 8; ++i) chk |= (uint64_t)body[4 + i] << (8 * i);
+  char *text = NULL;
+  if (len <= REC_MAX_TEXT && (text = malloc((size_t)len + 1)) != NULL) {
+    uLongf dl = len;
+    if (uncompress((Bytef *)text, &dl, body + 12, (uLong)(n - 20)) != Z_OK || dl != len || rec_hash((const unsigned char *)text, len) != chk) {
+      free(text);
+      text = NULL;
+    } else {
+      text[len] = 0;
+      if (tlen) *tlen = len;
+    }
+  }
+  free(body);
+  return text;
+}
+
+/* a whole file (not past max bytes), the caller frees; NULL if there is none */
+static unsigned char *rec_slurp(const char *path, long max, size_t *n) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  fseek(f, 0, SEEK_END);
+  long size = ftell(f);
+  fseek(f, 0, SEEK_SET);
+  unsigned char *b = size >= 0 && size <= max ? malloc((size_t)size + 1) : NULL;
+  if (b && fread(b, 1, (size_t)size, f) != (size_t)size) free(b), b = NULL;
+  fclose(f);
+  if (b) b[size] = 0, *n = (size_t)size;
+  return b;
+}
+
+/* bytes to a file the whole way or not at all (written beside, then put in its place) */
+static int rec_put(const char *path, const unsigned char *b, size_t n) {
+  char tmp[1450];
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  FILE *f = fopen(tmp, "wb");
+  if (!f) return 0;
+  int bad = fwrite(b, 1, n, f) != n || fflush(f) != 0 || ferror(f);
+  bad |= fclose(f) != 0;
+  if (bad) {
+    remove(tmp);
+    return 0;
+  }
+#ifdef _WIN32
+  remove(path);
+#endif
+  return rename(tmp, path) == 0;
+}
+
+static void records_mkdir(void) {
+  char dir[1100];
+  snprintf(dir, sizeof dir, "%s/records", G.save_dir);
+#ifdef _WIN32
+  _mkdir(dir);
+#else
+  mkdir(dir, 0755);
+#endif
+}
+
+/* ---- the player's bests of a save: save_dir/records/card<n>.dat (save n's): a line with the player's best on each course (ms, 0 = none), then a line
+ * "car <course> <pack> <ms>" for each car type's best on a course. Read once from the plain save_dir/records<n> of the builds before it, when there is no .dat yet. ---- */
 int app_best_ms(int course) { return course >= 0 && course < CAR_COURSES ? G.best_ms[course] : 0; }
 
+static void card_path(char *p, size_t n, int slot) { snprintf(p, n, "%s/records/card%d.dat", G.save_dir, slot); }
+
+static void records_save(void);
 static void records_load(void) {
   char path[1100];
-  snprintf(path, sizeof path, "%s/records%d", G.save_dir, G.menu.save_slot);
-  FILE *f = G.menu.save_slot ? fopen(path, "r") : NULL;
-  for (int i = 0; i < CAR_COURSES; ++i)
-    if (!f || fscanf(f, "%d", &G.best_ms[i]) != 1 || G.best_ms[i] < 0) G.best_ms[i] = 0;
+  char *text = NULL;
+  size_t n = 0;
+  memset(G.best_ms, 0, sizeof G.best_ms);
   G.n_car_best = 0;
+  if (!G.menu.save_slot) return;
+  card_path(path, sizeof path, G.menu.save_slot);
+  unsigned char *b = rec_slurp(path, REC_MAX_BYTES, &n);
+  if (b) {
+    text = rec_unpack(MAGIC_CARD, b, n, NULL);
+    if (!text) fprintf(stderr, "records: %s could not be read (changed or damaged): the bests start over\n", path);
+    free(b);
+  } else { /* (a save from before the folder: its plain file, once) */
+    snprintf(path, sizeof path, "%s/records%d", G.save_dir, G.menu.save_slot);
+    text = (char *)rec_slurp(path, REC_MAX_BYTES, &n);
+  }
+  if (!text) return;
+  const char *p = text;
+  int used = 0;
+  for (int i = 0; i < CAR_COURSES; ++i) {
+    int v = 0;
+    if (sscanf(p, "%d%n", &v, &used) != 1) break;
+    p += used;
+    G.best_ms[i] = v > 0 ? v : 0;
+  }
   int course, pack, ms;
-  while (f && G.n_car_best < CAR_BEST_MAX && fscanf(f, " car %d %d %d", &course, &pack, &ms) == 3)
+  while (G.n_car_best < CAR_BEST_MAX && sscanf(p, " car %d %d %d%n", &course, &pack, &ms, &used) == 3) {
+    p += used;
     if (course >= 0 && course < CAR_COURSES && ms > 0) {
       G.car_best[G.n_car_best].course = course;
       G.car_best[G.n_car_best].pack = pack;
       G.car_best[G.n_car_best++].ms = ms;
     }
-  if (f) fclose(f);
+  }
+  free(text);
+  if (getenv("MT3DX_CARD_TEST")) { /* test: the bests as read, and the first course's best set to this many ms, kept (a second start reads it back) */
+    fprintf(stderr, "records: save %d: course 0 best %d ms, %d car bests\n", G.menu.save_slot, G.best_ms[0], G.n_car_best);
+    G.best_ms[0] = atoi(getenv("MT3DX_CARD_TEST"));
+    records_save();
+  }
 }
 
 static void records_save(void) {
-  char path[1100];
-  if (!G.menu.save_slot) return;
-  snprintf(path, sizeof path, "%s/records%d", G.save_dir, G.menu.save_slot);
-  FILE *f = fopen(path, "w");
-  if (!f) return;
-  for (int i = 0; i < CAR_COURSES; ++i) fprintf(f, "%d%c", G.best_ms[i], i + 1 < CAR_COURSES ? ' ' : '\n');
-  for (int i = 0; i < G.n_car_best; ++i) fprintf(f, "car %d %d %d\n", G.car_best[i].course, G.car_best[i].pack, G.car_best[i].ms);
-  fclose(f);
+  char path[1100], *text = malloc(64 * 1024);
+  if (!G.menu.save_slot || !text) {
+    free(text);
+    return;
+  }
+  size_t len = 0;
+  for (int i = 0; i < CAR_COURSES; ++i) len += (size_t)snprintf(text + len, 64 * 1024 - len, "%d%c", G.best_ms[i], i + 1 < CAR_COURSES ? ' ' : '\n');
+  for (int i = 0; i < G.n_car_best && len < 64 * 1024 - 80; ++i)
+    len += (size_t)snprintf(text + len, 64 * 1024 - len, "car %d %d %d\n", G.car_best[i].course, G.car_best[i].pack, G.car_best[i].ms);
+  size_t olen = 0;
+  unsigned char *out = rec_pack(MAGIC_CARD, text, len, &olen);
+  free(text);
+  if (!out) return;
+  records_mkdir();
+  card_path(path, sizeof path, G.menu.save_slot);
+  rec_put(path, out, olen);
+  free(out);
 }
 
-/* save_dir/ranking: the machine ranking of time attack runs, every save together (as the arcade keeps it for every card): a line
- * "rank <course slot> <ms> <hp> <handling grade> <name: 5 characters> <the car label, with " #n" past a first card of its model>" for each kept
- * run (30 a course, fastest first) */
+/* The machine time attack ranking, in save_dir/records/: every file in the folder is a list of runs, whatever its name, and they are merged (a run in two files counts once) into the
+ * ranking the game shows (30 a course, fastest first). The game writes its own runs to records/my-times.rec only; to share times, send that file (rename it as you like) and put the
+ * files you are sent in the folder: they are read at the start and again within a few seconds of a change, with the game running. A line of the text inside is
+ * "rank2 <course slot> <ms> <hp> <handling grade> <class> <name: 5 characters> <the car label, with " #n" past a first card of its model>", as the old save_dir/ranking has them,
+ * which is read once, to start the folder's own file, and then left alone. A line this build cannot place (a car it has not, a number out of range) is left out, and a file that has
+ * been changed, or is not one, is left out whole. Every save together, as the arcade keeps it for every card. */
 static int car_by_label(const char *label, int *maker, int *car, int *slot);
-static void ranking_load(void) {
-  char path[1100], line[320], label[220];
-  snprintf(path, sizeof path, "%s/ranking", G.save_dir);
-  FILE *f = fopen(path, "r");
-  memset(G.menu.rank_n, 0, sizeof G.menu.rank_n);
-  while (f && fgets(line, sizeof line, f)) {
-    int course, ms, hp, grade, nm[5];
-    int cls = 0; /* ("rank2" has the class after the grade; a "rank" line from before it, class N) */
-    if (!(sscanf(line, "rank2 %d %d %d %d %d %d %d %d %d %d %219[^\n]", &course, &ms, &hp, &grade, &cls, &nm[0], &nm[1], &nm[2], &nm[3], &nm[4],
-                 label) == 11 ||
-          sscanf(line, "rank %d %d %d %d %d %d %d %d %d %219[^\n]", &course, &ms, &hp, &grade, &nm[0], &nm[1], &nm[2], &nm[3], &nm[4],
-                 label) == 10))
-      continue;
-    int mk, c, sl;
-    if (course < 0 || course >= MENU_RANK_COURSES || ms <= 0 || !car_by_label(label, &mk, &c, &sl)) continue;
-    menu_rank_row row = { ms, { 0 }, (signed char)mk, (signed char)c, (short)hp, (signed char)(grade >= 0 && grade < 5 ? grade : 2), (signed char)(cls >= 0 && cls <= 46 ? cls : 0) };
-    for (int i = 0; i < 5; ++i) row.name[i] = (short)(nm[i] >= 0 && nm[i] < 256 ? nm[i] : -1);
-    menu_rank_add(&G.menu, course, &row);
+#define REC_OWN "my-times.rec"
+static menu_rank_row OWN_ROW[MENU_RANK_COURSES][MENU_RANK_KEEP]; /* the runs made here: what my-times.rec keeps, whatever the others' files push out of the shown ranking */
+static unsigned char OWN_N[MENU_RANK_COURSES];
+static unsigned long REC_SIG; /* the folder as it was read (names, sizes, times) */
+static int REC_FILES, REC_RUNS;
+
+static int rank_same(const menu_rank_row *a, const menu_rank_row *b) {
+  return a->ms == b->ms && a->maker == b->maker && a->car == b->car && a->hp == b->hp && a->grade == b->grade && a->cls == b->cls && !memcmp(a->name, b->name, sizeof a->name);
+}
+
+static int rank_has(const menu_rank_row *t, int n, const menu_rank_row *r) {
+  for (int i = 0; i < n; ++i)
+    if (rank_same(&t[i], r)) return 1;
+  return 0;
+}
+
+/* a run into the own list (sorted, 30 a course, a tie behind the older run): 1 if it is kept */
+static int own_add(int course, const menu_rank_row *row) {
+  if (course < 0 || course >= MENU_RANK_COURSES) return 0;
+  menu_rank_row *t = OWN_ROW[course];
+  int n = OWN_N[course], at = 0;
+  if (rank_has(t, n, row)) return 0;
+  while (at < n && t[at].ms <= row->ms) at++;
+  if (at >= MENU_RANK_KEEP) return 0;
+  if (n < MENU_RANK_KEEP) n++;
+  for (int i = n - 1; i > at; --i) t[i] = t[i - 1];
+  t[at] = *row;
+  OWN_N[course] = (unsigned char)n;
+  return 1;
+}
+
+/* one line of a records file's text: 1 and the run, or 0 */
+static int rank_parse(const char *line, int *course_out, menu_rank_row *row) {
+  int course, ms, hp, grade, nm[5];
+  char label[220];
+  int cls = 0; /* ("rank2" has the class after the grade; a "rank" line from before it, class N) */
+  if (!(sscanf(line, "rank2 %d %d %d %d %d %d %d %d %d %d %219[^\n]", &course, &ms, &hp, &grade, &cls, &nm[0], &nm[1], &nm[2], &nm[3], &nm[4], label) == 11 ||
+        sscanf(line, "rank %d %d %d %d %d %d %d %d %d %219[^\n]", &course, &ms, &hp, &grade, &nm[0], &nm[1], &nm[2], &nm[3], &nm[4], label) == 10))
+    return 0;
+  int mk, c, sl;
+  char *cr = strchr(label, '\r');
+  if (cr) *cr = 0;
+  if (course < 0 || course >= MENU_RANK_COURSES || ms <= 0 || ms > 3599999 || !car_by_label(label, &mk, &c, &sl)) return 0;
+  memset(row, 0, sizeof *row);
+  row->ms = ms, row->maker = (signed char)mk, row->car = (signed char)c;
+  row->hp = (short)(hp >= 0 && hp <= 3000 ? hp : 0);
+  row->grade = (signed char)(grade >= 0 && grade < 5 ? grade : 2);
+  row->cls = (signed char)(cls >= 0 && cls <= 46 ? cls : 0);
+  for (int i = 0; i < 5; ++i) row->name[i] = (short)(nm[i] >= 0 && nm[i] < 256 ? nm[i] : -1);
+  *course_out = course;
+  return 1;
+}
+
+/* the lines of a text into the ranking shown (and, for the own file, into the own list): the runs it gave */
+static int rank_add_text(const char *text, int own) {
+  int got = 0, lines = 0;
+  char line[320];
+  for (const char *p = text; *p && lines++ < 20000;) {
+    const char *e = strchr(p, '\n');
+    size_t len = e ? (size_t)(e - p) : strlen(p);
+    if (len >= sizeof line) len = sizeof line - 1;
+    memcpy(line, p, len), line[len] = 0;
+    p = e ? e + 1 : p + strlen(p);
+    int course;
+    menu_rank_row row;
+    if (!rank_parse(line, &course, &row)) continue;
+    if (own) own_add(course, &row);
+    if (!rank_has(G.menu.rank_row[course], G.menu.rank_n[course], &row)) menu_rank_add(&G.menu, course, &row);
+    got++;
   }
-  if (f) fclose(f);
+  return got;
+}
+
+/* a records file into the ranking: the runs it gave, -1 if it is not one (or has been changed), -2 if it is a save's bests (not a ranking file: left alone) */
+static int rank_read_file(const char *path, int own) {
+  size_t n = 0;
+  unsigned char *b = rec_slurp(path, REC_MAX_BYTES, &n);
+  if (!b) return -1;
+  if (n >= 4 && !memcmp(b, MAGIC_CARD, 4)) {
+    free(b);
+    return -2;
+  }
+  char *text = rec_unpack(MAGIC_RANK, b, n, NULL);
+  free(b);
+  if (!text) return -1;
+  int got = rank_add_text(text, own);
+  free(text);
+  return got;
+}
+
+/* the own runs, packed, into the folder's own file */
+static int rank_write_own(void) {
+  size_t cap = (size_t)MENU_RANK_COURSES * MENU_RANK_KEEP * 320 + 16, len = 0;
+  char *text = malloc(cap);
+  if (!text) return 0;
+  text[0] = 0;
+  for (int course = 0; course < MENU_RANK_COURSES; ++course)
+    for (int i = 0; i < OWN_N[course]; ++i) {
+      const menu_rank_row *r = &OWN_ROW[course][i];
+      len += (size_t)snprintf(text + len, cap - len, "rank2 %d %d %d %d %d %d %d %d %d %d %s\n", course, r->ms, r->hp, r->grade, r->cls, r->name[0], r->name[1], r->name[2], r->name[3],
+                              r->name[4], CARDB_CARS[r->maker][r->car].label);
+      if (len >= cap - 340) break;
+    }
+  size_t olen = 0;
+  unsigned char *out = rec_pack(MAGIC_RANK, text, len, &olen);
+  free(text);
+  if (!out) return 0;
+  records_mkdir();
+  char path[1400];
+  snprintf(path, sizeof path, "%s/records/" REC_OWN, G.save_dir);
+  int ok = rec_put(path, out, olen);
+  free(out);
+  return ok;
+}
+
+/* the folder's names, sizes and times as one number (0 for no folder) */
+static unsigned long records_signature(int *files) {
+  char dir[1100];
+  snprintf(dir, sizeof dir, "%s/records", G.save_dir);
+  DIR *d = opendir(dir);
+  unsigned long sig = 1;
+  *files = 0;
+  if (!d) return 0;
+  struct dirent *e;
+  while ((e = readdir(d))) {
+    char path[1400];
+    struct stat st;
+    size_t nl = strlen(e->d_name);
+    if (e->d_name[0] == '.' || nl > 200 || (nl > 4 && !strcmp(e->d_name + nl - 4, ".tmp"))) continue;
+    snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    unsigned long h = 5381;
+    for (const char *p = e->d_name; *p; ++p) h = h * 33 + (unsigned char)*p;
+    sig += (h ^ ((unsigned long)st.st_size * 2654435761UL) ^ ((unsigned long)st.st_mtime * 40503UL));
+    (*files)++;
+  }
+  closedir(d);
+  return sig;
+}
+
+/* the ranking from the folder: the own file first (so a tie keeps the player's own run ahead), then the others'. The first time, the old save_dir/ranking becomes the own file. */
+static void records_reload(void) {
+  char dir[1100], path[1400];
+  snprintf(dir, sizeof dir, "%s/records", G.save_dir);
+  records_mkdir();
+  memset(G.menu.rank_n, 0, sizeof G.menu.rank_n);
+  memset(OWN_N, 0, sizeof OWN_N);
+  snprintf(path, sizeof path, "%s/" REC_OWN, dir);
+  int migrate = 0, runs = 0;
+  size_t n = 0;
+  unsigned char *probe = rec_slurp(path, REC_MAX_BYTES, &n);
+  if (probe) {
+    free(probe);
+    int got = rank_read_file(path, 1);
+    if (got < 0) fprintf(stderr, "records: %s could not be read (changed or damaged): its runs are not counted\n", path);
+    else runs += got;
+  } else {
+    char old[1100];
+    snprintf(old, sizeof old, "%s/ranking", G.save_dir);
+    char *text = (char *)rec_slurp(old, REC_MAX_BYTES, &n); /* (the plain file of the builds before: read once, and left as it is) */
+    if (text) {
+      int got = rank_add_text(text, 1);
+      free(text);
+      runs += got;
+      migrate = got > 0;
+    }
+  }
+  DIR *d = opendir(dir);
+  struct dirent *e;
+  while (d && (e = readdir(d))) {
+    struct stat st;
+    size_t nl = strlen(e->d_name);
+    if (e->d_name[0] == '.' || nl > 200 || !strcmp(e->d_name, REC_OWN) || (nl > 4 && !strcmp(e->d_name + nl - 4, ".tmp"))) continue;
+    snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    int got = rank_read_file(path, 0);
+    if (got == -2) continue;
+    if (got < 0) {
+      fprintf(stderr, "records: %s: not a records file, or changed since it was made: left out\n", e->d_name);
+      continue;
+    }
+    runs += got;
+    fprintf(stderr, "records: %s: %d runs\n", e->d_name, got);
+  }
+  if (d) closedir(d);
+  if (migrate && rank_write_own()) fprintf(stderr, "records: the old ranking file is now %s/" REC_OWN "\n", dir);
+  REC_SIG = records_signature(&REC_FILES);
+  REC_RUNS = runs;
+  int shown = 0;
+  for (int c = 0; c < MENU_RANK_COURSES; ++c) shown += G.menu.rank_n[c];
+  fprintf(stderr, "records: %d file(s) in %s, %d runs read, %d shown\n", REC_FILES, dir, runs, shown);
+}
+
+static void ranking_save(void);
+static void ranking_load(void) {
+  records_reload();
+  if (getenv("MT3DX_RANK_TEST")) { /* test: a run of this many ms on course 0 as a run of the player's, through the code a finished run takes */
+    int mk, c, sl;
+    if (car_by_label("TOYOTA SUPRA RZ [JZA80]", &mk, &c, &sl)) {
+      menu_rank_row row = { atoi(getenv("MT3DX_RANK_TEST")), { 65, 66, 67, 68, 69 }, (signed char)mk, (signed char)c, 700, 1, 0 };
+      int shown = menu_rank_add(&G.menu, 0, &row), kept = own_add(0, &row);
+      fprintf(stderr, "records: test run %d ms: place %d, own %d\n", row.ms, shown, kept);
+      if (shown || kept) ranking_save();
+    }
+  }
+}
+
+/* the folder changed (a file put in, taken out, renamed or sent again) with the game running: read again, in the menus, at most every 2 s */
+static void records_poll(void) {
+  static time_t last;
+  time_t now = time(NULL);
+  if (now - last < 2) return;
+  last = now;
+  int files;
+  unsigned long sig = records_signature(&files);
+  if (sig != REC_SIG) records_reload();
 }
 
 static void ranking_save(void) {
-  char path[1100], tmp[1110];
-  snprintf(path, sizeof path, "%s/ranking", G.save_dir);
-  snprintf(tmp, sizeof tmp, "%s.tmp", path);
-  FILE *f = fopen(tmp, "w");
-  if (!f) return;
-  for (int course = 0; course < MENU_RANK_COURSES; ++course)
-    for (int i = 0; i < G.menu.rank_n[course]; ++i) {
-      const menu_rank_row *r = &G.menu.rank_row[course][i];
-      fprintf(f, "rank2 %d %d %d %d %d %d %d %d %d %d %s\n", course, r->ms, r->hp, r->grade, r->cls, r->name[0], r->name[1], r->name[2], r->name[3],
-              r->name[4], CARDB_CARS[r->maker][r->car].label);
-    }
-  int bad = fflush(f) != 0 || ferror(f);
-  bad |= fclose(f) != 0;
-  if (bad) {
-    remove(tmp);
-    return;
-  }
-#if defined(_WIN32) || defined(__SWITCH__)
-  remove(path);
-#endif
-  rename(tmp, path);
+  rank_write_own();
+  REC_SIG = records_signature(&REC_FILES); /* (what the game wrote is not a change to read) */
 }
 
 static void records_show(int course) {
@@ -831,7 +1221,8 @@ static void records_goal(int course, const car_race *race, menu_result *res, int
     row.grade = (signed char)car_tune_grade(power, handling);
     row.cls = G.menu.class_car[G.menu.maker][menu_slot(&G.menu)];
     memcpy(row.name, G.menu.name, sizeof row.name);
-    if (menu_rank_add(&G.menu, slot, &row)) ranking_save();
+    int shown = menu_rank_add(&G.menu, slot, &row), kept = own_add(slot, &row);
+    if (shown || kept) ranking_save();
   }
 }
 
@@ -978,12 +1369,64 @@ static int options_peek(int k, int def) {
   return n > k ? v[k] : def;
 }
 
+/* the macOS player's BACKGROUND LOADING (the loading thread), read before the game starts: dir/option's "loader" line, on if there is none */
+int app_loader_pref(const char *dir) {
+  char path[1100], line[512];
+  int on = 1;
+  snprintf(path, sizeof path, "%s/option", dir);
+  FILE *f = fopen(path, "r");
+  if (!f) return 1;
+  while (fgets(line, sizeof line, f)) {
+    int v;
+    if (sscanf(line, "loader %d", &v) == 1) on = v != 0;
+  }
+  fclose(f);
+  return on;
+}
+
+/* the Windows player's GRAPHICS API, FRAME PACING and FRAME TIMING LOG, read before the game starts: dir/option's "pcgfx" line, the defaults
+ * (Vulkan, auto, off) if there is none */
+void app_pc_pref(const char *dir, int out[3]) {
+  char path[1100], line[512];
+  out[0] = MENU_PC_API_VULKAN, out[1] = MENU_PC_PACE_AUTO, out[2] = 0;
+  snprintf(path, sizeof path, "%s/option", dir);
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  while (fgets(line, sizeof line, f)) {
+    int v[3];
+    if (sscanf(line, "pcgfx %d %d %d", &v[0], &v[1], &v[2]) == 3) {
+      out[0] = v[0] >= 0 && v[0] < MENU_PC_APIS ? v[0] : MENU_PC_API_VULKAN;
+      out[1] = v[1] >= 0 && v[1] < MENU_PC_PACES ? v[1] : MENU_PC_PACE_AUTO;
+      out[2] = v[2] != 0;
+    }
+  }
+  fclose(f);
+}
+
+/* save_dir/option's "gfx2" line (ANTI-ALIASING 0 off, 1 2X, 2 4X; the RESOLUTION SCALE step), or the defaults of a file without it: 2X, full size (the 4X of the older option line counts) */
+static void options_peek_gfx2(int *aa, int *rs) {
+  char path[1100], line[512];
+  *aa = options_peek(12, 0) ? 2 : 1, *rs = 6;
+  snprintf(path, sizeof path, "%s/option", G.save_dir);
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  while (fgets(line, sizeof line, f)) {
+    int a, r;
+    if (sscanf(line, "gfx2 %d %d", &a, &r) == 2) {
+      if (a >= 0 && a <= 2) *aa = a;
+      if (r >= 0 && r <= 6) *rs = r;
+    }
+  }
+  fclose(f);
+}
+
 /* The OPTION screen's graphics switches to the renderer (Android, render_hq on): the bloom,
  * the SSAO (its targets made the first time it is on), the last frame's reflections (the
  * paint's, the wet road's), the maps' HD packs (the map and its extras opened again at the
  * next menu frame); the wet road's strength is the race's (G.rp.wet) */
 static void hq_apply(void) {
   if (!G.hq_on) return;
+  render_hq_scale(MENU_RSCALE[G.menu.rscale >= 0 && G.menu.rscale <= 6 ? G.menu.rscale : 6]);
   int bloom = G.menu.bloom_on, ssao = G.menu.ssao_on, env = (G.menu.over_on ? 1 : 0) | (G.menu.wet_on ? 2 : 0);
   if (ssao && !G.hq_ssao_made) render_ssao(1.0f), G.hq_ssao_made = 1;
   if (bloom != G.hq_bloom || ssao != G.hq_ssao || env != G.hq_env) {
@@ -1076,8 +1519,40 @@ static int options_load(void) {
   if (n >= 3 && fscanf(f, " lock60 %d", &fl60) == 1) G.menu.lock60 = fl60 != 0;
   int sm = 1; /* (SMOOTH MOTION, after it: on unless the file says off) */
   if (n >= 3 && fscanf(f, " smooth %d", &sm) == 1) G.menu.smooth_on = sm != 0;
+  int ta = 10; /* (the touch controls' BUTTON OPACITY, after it: solid unless the file says less) */
+  if (n >= 3 && fscanf(f, " touchalpha %d", &ta) == 1) G.menu.key_alpha = ta < 1 ? 1 : ta > 10 ? 10 : ta;
+  int ld = 1; /* (BACKGROUND LOADING, the macOS player's: on unless the file says off; read after gfx2 below) */
+  int g2[2] = { -1, 6 }; /* (ANTI-ALIASING's three steps and the RESOLUTION SCALE's, after it: a file from before has the 2X / 4X the option line says, and the full size) */
+  int have_g2 = n >= 3 && fscanf(f, " gfx2 %d %d", &g2[0], &g2[1]) == 2;
+  if (n >= 3 && fscanf(f, " loader %d", &ld) == 1) G.menu.loader_on = ld != 0;
+  int pc[3]; /* (the Windows player's GRAPHICS API, FRAME PACING and FRAME TIMING LOG, after it: a file from before has the defaults) */
+  if (n >= 3 && fscanf(f, " pcgfx %d %d %d", &pc[0], &pc[1], &pc[2]) == 3) {
+    G.menu.pc_api = pc[0] >= 0 && pc[0] < MENU_PC_APIS ? pc[0] : MENU_PC_API_VULKAN;
+    G.menu.pc_pace = pc[1] >= 0 && pc[1] < MENU_PC_PACES ? pc[1] : MENU_PC_PACE_AUTO;
+    G.menu.pc_log = pc[2] != 0;
+  }
+  int tl = 1; /* (TIME LIMIT, after it: on unless the file says off) */
+  if (n >= 3 && fscanf(f, " timer %d", &tl) == 1) G.menu.timer_on = tl != 0;
+  int an = -1; /* (ANISOTROPIC FILTERING, after it: a file from before keeps save_dir/graphics's aniso, 16 without one) */
+  if (n >= 3 && fscanf(f, " aniso %d", &an) == 1 && an >= 0 && an <= 4) G.menu.aniso = an;
+  int rt = 1; /* (ROTARY BUZZER, after it: on unless the file says off) */
+  if (n >= 3 && fscanf(f, " rotary %d", &rt) == 1) G.menu.rev_tone_on = rt != 0;
+  int vf = 0; /* (DRAW DISTANCE, after it: the arcade's unless the file says farther) */
+  if (n >= 3 && fscanf(f, " farview %d", &vf) == 1 && vf >= 0 && vf < MENU_FAR_STEPS) G.menu.view_far = vf;
+  int tr = 1; /* (TAIL LIGHT TRAILS, after it: on unless the file says off) */
+  if (n >= 3 && fscanf(f, " trails %d", &tr) == 1) G.menu.trail_on = tr != 0;
+  int ct = 0; /* (CENTER TACH, after it: off unless the file says on) */
+  if (n >= 3 && fscanf(f, " centertach %d", &ct) == 1) G.menu.center_tach = ct != 0;
+  int ar = 0; /* (ASPECT RATIO, after it: FREE unless the file says 4:3 or 16:9) */
+  if (n >= 3 && fscanf(f, " aspect %d", &ar) == 1 && ar >= 0 && ar < MENU_ASPECTS) G.menu.aspect = ar;
+  int tv = -1; /* (VOLUME > TRAFFIC, after it: 0..10, 5 the arcade's level; a file from before keeps the default) */
+  if (n >= 3 && fscanf(f, " traffic_vol %d", &tv) == 1 && tv >= 0 && tv <= 10) G.menu.vol[6] = tv;
+  int tyv = -1; /* (VOLUME > TIRES, after it: 0..10, 5 the arcade's level; a file from before keeps the default) */
+  if (n >= 3 && fscanf(f, " tires_vol %d", &tyv) == 1 && tyv >= 0 && tyv <= 10) G.menu.vol[7] = tyv;
   fclose(f);
   if (n < 3) return 0;
+  G.menu.aa_mode = have_g2 && g2[0] >= 0 && g2[0] <= 2 ? g2[0] : hq[5] ? 2 : 1;
+  G.menu.rscale = have_g2 && g2[1] >= 0 && g2[1] <= 6 ? g2[1] : 6;
   G.menu.hires = hires != 0;
   G.menu.hd_tex = hq[0] != 0, G.menu.bloom_on = hq[1] != 0, G.menu.ssao_on = hq[2] != 0;
   G.menu.wet_on = hq[3] != 0, G.menu.paint_on = hq[4] != 0, G.menu.aa4 = hq[5] != 0;
@@ -1092,8 +1567,8 @@ static int options_load(void) {
 }
 
 static void options_save(void) {
-  static int last[80] = { -1 };
-  int now[80] = { G.menu.gyro, G.menu.gyro_sens, G.menu.over_on, G.menu.sharp_on, G.menu.pedal_slide, G.menu.ao_on,
+  static int last[96] = { -1 };
+  int now[96] = { G.menu.gyro, G.menu.gyro_sens, G.menu.over_on, G.menu.sharp_on, G.menu.pedal_slide, G.menu.ao_on,
                   G.menu.bm_on, G.menu.hd_tex, G.menu.bloom_on, G.menu.ssao_on, G.menu.wet_on, G.menu.paint_on,
                   G.menu.aa4, G.menu.hires };
   for (int g = 0; g < 3; ++g)
@@ -1114,7 +1589,19 @@ static void options_save(void) {
   for (int e = 0; e < 7; ++e) now[51 + e * 3] = G.menu.el_k[e], now[52 + e * 3] = G.menu.el_dx[e], now[53 + e * 3] = G.menu.el_dy[e];
   for (int g = 3; g < HUD_KEY_GROUPS; ++g) /* (the shift keys' own, after them) */
     now[72 + (g - 3) * 3] = G.menu.key_k[g], now[73 + (g - 3) * 3] = G.menu.key_dx[g], now[74 + (g - 3) * 3] = G.menu.key_dy[g];
-  now[78] = G.menu.lock60, now[79] = G.menu.smooth_on;
+  now[78] = G.menu.lock60, now[79] = G.menu.smooth_on, now[80] = G.menu.key_alpha;
+  now[81] = G.menu.aa_mode, now[82] = G.menu.rscale, now[83] = G.menu.loader_on;
+  now[84] = G.menu.pc_api, now[85] = G.menu.pc_pace, now[86] = G.menu.pc_log;
+  now[87] = G.menu.timer_on;
+  now[88] = G.menu.aniso;
+  now[89] = G.menu.rev_tone_on;
+  now[90] = G.menu.view_far;
+  now[91] = G.menu.trail_on;
+  now[92] = G.menu.center_tach;
+  now[93] = G.menu.aspect;
+  now[94] = G.menu.vol[6];
+  now[95] = G.menu.vol[7];
+  now[12] = G.menu.aa_mode == 2; /* (the option line's 4X, as it was) */
   if (G.options_global && !memcmp(now, last, sizeof now)) return;
   char path[1100];
   snprintf(path, sizeof path, "%s/option", G.save_dir);
@@ -1149,6 +1636,19 @@ static void options_save(void) {
   fprintf(f, "\n");
   fprintf(f, "lock60 %d\n", now[78]);
   fprintf(f, "smooth %d\n", now[79]);
+  fprintf(f, "touchalpha %d\n", now[80]);
+  fprintf(f, "gfx2 %d %d\n", now[81], now[82]);
+  fprintf(f, "loader %d\n", now[83]);
+  fprintf(f, "pcgfx %d %d %d\n", now[84], now[85], now[86]);
+  fprintf(f, "timer %d\n", now[87]);
+  fprintf(f, "aniso %d\n", now[88]);
+  fprintf(f, "rotary %d\n", now[89]);
+  fprintf(f, "farview %d\n", now[90]);
+  fprintf(f, "trails %d\n", now[91]);
+  fprintf(f, "centertach %d\n", now[92]);
+  fprintf(f, "aspect %d\n", now[93]);
+  fprintf(f, "traffic_vol %d\n", now[94]);
+  fprintf(f, "tires_vol %d\n", now[95]);
   fclose(f);
   memcpy(last, now, sizeof last);
   G.options_global = 1;
@@ -1443,7 +1943,7 @@ static void garage_save(void) {
     remove(bak);
     rename(path, bak);
   }
-#if defined(_WIN32) || defined(__SWITCH__)
+#ifdef _WIN32
   remove(path); /* (Windows' rename does not replace) */
 #endif
   if (rename(tmp, path) != 0) fprintf(stderr, "garage%d: could not move the new file in\n", G.menu.save_slot);
@@ -1542,6 +2042,11 @@ static void save_erase(int n) {
     snprintf(path, sizeof path, "%s/%s%d", G.save_dir, WHAT[i], n);
     remove(path);
   }
+  { /* (and the bests in the records folder) */
+    char path[1100];
+    card_path(path, sizeof path, n);
+    remove(path);
+  }
   if (G.menu.save_slot == n) {
     G.menu.save_slot = 0;
     save_slot_write();
@@ -1557,6 +2062,8 @@ static void save_take(void) {
   if (G.menu.save_pick_new) {
     char path[1100];
     snprintf(path, sizeof path, "%s/records%d", G.save_dir, G.menu.save_slot);
+    remove(path);
+    card_path(path, sizeof path, G.menu.save_slot);
     remove(path);
     garage_save();
   } else {
@@ -1675,11 +2182,14 @@ int app_init(const char *data_dir, int fb_width, int fb_height, float screen_w, 
     /* (hq_2x: 2x MSAA, to weigh against the 4x) */
     snprintf(path, sizeof path, "%s/hq_2x", G.data_dir);
     /* (and the OPTION screen's ANTI-ALIASING 2X, save_dir/option's 13th: from this start) */
-    int ms2 = access(path, F_OK) == 0 || !options_peek(12, 0);
+    int aa_mode, rs_step;
+    options_peek_gfx2(&aa_mode, &rs_step);
+    int ms2 = access(path, F_OK) == 0 || aa_mode == 1;
     /* (hq_blits: the multisampled buffers resolved by blits, not rendered into textures) */
     snprintf(path, sizeof path, "%s/hq_blits", G.data_dir);
     if (access(path, F_OK) == 0) render_hq_blits();
-    G.hq_on = render_hq(ms2 ? 2 : 4, 0.6f);
+    G.hq_on = render_hq(aa_mode == 0 ? 1 : ms2 ? 2 : 4, 0.6f); /* (1: no multisampling) */
+    render_hq_scale(MENU_RSCALE[rs_step]);
     G.hq_bloom = -1; /* (hq_apply hands render_hq the switches whatever they are) */
     /* the race's ambient occlusion only with a file ssao_on or the OPTION screen's SSAO (its
      * 20 ms on the Mi 6 cost the 60 fps; hq_apply) */
@@ -1729,9 +2239,19 @@ int app_init(const char *data_dir, int fb_width, int fb_height, float screen_w, 
   snprintf(path, sizeof path, "%s/minicourse.wpk", data_dir);
   if (wpk_load(&G.mini, path) == 0) G.mini.two_sided = 1;
   else fprintf(stderr, "no %s, no 3D map on the course selects\n", path);
+  { /* its objects (minicourse.names, a line each): a pack from before the story's cards has fewer than the header names */
+    snprintf(path, sizeof path, "%s/minicourse.names", data_dir);
+    FILE *f = fopen(path, "rb");
+    int c, lines = 0;
+    while (f && (c = fgetc(f)) != EOF) lines += c == '\n';
+    if (f) fclose(f);
+    G.mini_objects = lines;
+    if (lines < MINI_OBJECTS) fprintf(stderr, "minicourse: %d of %d objects (data from before the story select's map: run the setup again)\n", lines, MINI_OBJECTS);
+  }
   snprintf(path, sizeof path, "%s/aura.wpk", data_dir);
   if (wpk_load(&G.aura, path) == 0) G.aura.two_sided = 1;
   else fprintf(stderr, "no %s, no aura round the car\n", path);
+  stagefx_init(data_dir); /* (the planes, trains, airships and boats going by: data/stagefx/) */
   static const char *const TRAFFIC_FILE[CAR_TRAFFIC_MODELS] = { "nze121", "kzh100g", "truck", "rc2" };
   for (int k = 0; k < CAR_TRAFFIC_MODELS; ++k) {
     snprintf(path, sizeof path, "%s/traffic/%s.wpk", data_dir, TRAFFIC_FILE[k]);
@@ -1766,6 +2286,8 @@ int app_init(const char *data_dir, int fb_width, int fb_height, float screen_w, 
     G.rp.range[WPK_SHORT] = 12000.0f;
     G.rp.range[WPK_LONG] = 18000.0f;
   }
+  memcpy(G.range_base, G.rp.range, sizeof G.range_base); /* (DRAW DISTANCE scales these at a race's start) */
+  G.view_far = 20000.0f;
   if (anm_load(data_dir) != 0) {
     snprintf(G.error, sizeof G.error, "cannot load %s/menu.bin", data_dir);
     return -1;
@@ -1773,7 +2295,11 @@ int app_init(const char *data_dir, int fb_width, int fb_height, float screen_w, 
   menu_init(&G.menu);
   ranking_load(); /* the machine time attack ranking (save_dir/ranking) */
   save_open();
+  for (int k = 4; k >= 0; --k) /* (ANISOTROPIC FILTERING's default: save_dir/graphics's aniso, the nearest step at or under it) */
+    if (MENU_ANISO[k] <= G.aniso) { G.menu.aniso = k; break; }
   G.options_global = options_load();
+  G.menu.aniso_row = G.console;
+  if (getenv("MT3DX_TIMER")) G.menu.timer_on = atoi(getenv("MT3DX_TIMER")) != 0; /* (a test: TIME LIMIT for this run, 0 off) */
   if (getenv("MT3DX_STORY_TEST")) G.menu.story_test = atoi(getenv("MT3DX_STORY_TEST")) % 11;
   G.menu.hq_rows = G.hq_on;
   G.menu.res_row = !G.hq_on && !G.console; /* (an iPad's, an iPhone's: res_phone) */
@@ -1835,9 +2361,23 @@ void app_set_fullscreen(int on) {
 }
 void app_toggle_fullscreen(void) { app_set_fullscreen(!G.menu.fullscreen); }
 void app_window_row(int on) { G.menu.win_row = on != 0; }
+void app_aspect_row(int on) { G.menu.aspect_row = on != 0; }
+int app_aspect(void) { return G.menu.aspect; }
+void app_loader_row(int on) { G.menu.loader_row = on != 0; }
+void app_pc_row(int on) { G.menu.pc_row = on != 0; }
+void app_pc_api_set(int api) { /* (the player's fallback after a crash on Vulkan, issue 80: the GRAPHICS API it now runs on, saved) */
+  if (api < 0 || api >= MENU_PC_APIS || G.menu.pc_api == api) return;
+  G.menu.pc_api = api;
+  options_save();
+}
+int app_pc_pace(void) { return G.menu.pc_pace; }
+int app_pc_log(void) { return G.menu.pc_log; }
 void app_firewall_row(int on) { G.menu.fw_row = on != 0; }
 void app_frame_lock_row(int on) { G.menu.fps_row = on != 0; }
 int app_frame_lock(void) { return G.menu.fps_row && G.menu.lock60; }
+/* the refresh rate the Android player asks the system for: 60 with the lock; with smooth motion on and no lock a high one, since a phone that is left to choose often holds a game to 60 Hz
+ * whatever its screen can do (a "High" setting is only a ceiling, and some makers keep games to 60) and smooth motion is then never chosen (issue 36); 0 leaves it to the system */
+int app_frame_pref(void) { return !G.menu.fps_row ? 0 : G.menu.lock60 ? 60 : G.menu.smooth_on ? 120 : 0; }
 int app_black_level(void) { return G.menu.black_lv; }
 /* the pad's rumble now (haptic.c): nothing outside a running race */
 void app_rumble(float *low, float *high) {
@@ -1908,6 +2448,7 @@ void app_input(int kind, int code, int down, int repeat) {
     return;
   }
   if (race >= 0 && !down) app_key(RACE_KEY[race], 0); /* a key let go after the race has ended */
+  if (race >= 0 && down && !repeat && RACE_KEY[race] == APP_KEY_FLASH) G.menu.act_interrupt = 1; /* (the interrupt switch's job in the menus: menu.c) */
   int menu = bind_lookup(BIND_MENU, kind, code);
   if (down && menu >= 0 && (!repeat || menu <= BM_DOWN)) app_menu_action(menu); /* (BM_* are MENU_ACT_*'s order) */
 }
@@ -1923,7 +2464,7 @@ void app_key(int key, int down) {
   }
   if (key == APP_KEY_FLASH) { /* (held: the headlights flash while it is, from the press) */
     /* a press starts three blinks; holding does not repeat them, and a press while they run does nothing: the next three need a press of their own */
-    if (down && app_racing() && G.vs_race && !G.flash_on) G.flash_on = 1, G.flash_t0 = G.car.lamp_tick;
+    if (down && app_racing() && !G.flash_on) G.flash_on = 1, G.flash_t0 = G.car.lamp_tick;
     return;
   }
   if (!down || !app_racing()) return;
@@ -1950,7 +2491,9 @@ static void hud_options(void) {
   G.hud.steer_mode = G.menu.gyro;
   G.hud.gyro = G.menu.gyro == HUD_STEER_GYRO;
   G.hud.slide = G.menu.pedal_slide;
+  G.hud.center_tach = G.menu.center_tach;
   G.hud.tilt = G.tilt;
+  G.hud.key_alpha = 0.1f * (float)(G.menu.key_alpha < 1 ? 1 : G.menu.key_alpha > 10 ? 10 : G.menu.key_alpha);
   G.hud.full = (50.0f - (float)(G.menu.gyro_sens - 1) * (35.0f / 9.0f)) * 0.0174533f;
   /* the KEY LAYOUT's (menu.c MENU_LAYOUT) */
   for (int g = 0; g < HUD_KEY_GROUPS; ++g)
@@ -1981,6 +2524,14 @@ static float master_level(void) {
   return quiet ? 0.0f : (float)G.menu.vol[0] * 0.1f;
 }
 
+/* OPTION > VOLUME's levels into the mixer (each frame, and at once as the volume screen changes one, before its sound) */
+void app_volume_now(void) {
+  snd_set_volume(master_level(), (float)G.menu.vol[1] * 0.1f, (float)G.menu.vol[3] * 0.1f);
+  snd_set_balance((float)G.menu.vol[4] * 0.2f, (float)G.menu.vol[5] * 0.2f); /* (its ENGINE and TURBO rows: 5 = 1.0) */
+  snd_set_traffic((float)G.menu.vol[6] * 0.2f); /* (its TRAFFIC row: 5 = the arcade's level) */
+  snd_set_tires((float)G.menu.vol[7] * 0.2f); /* (its TIRES row: 5 = the arcade's level) */
+}
+
 float app_bgm_level(void) { return (G.in_menu ? 1.0f : menu_bgm_level(&G.menu)) * master_level() * (float)G.menu.vol[2] * 0.1f; }
 
 /* The 10-in-a-row's own music (getTenRoundBgm10, main 0x857ed60: the table at 0x9335240): a loop of data/sound/bgm/ten_<set><n> by level
@@ -1999,6 +2550,10 @@ static int ten_music(void) { return !G.in_menu && G.n_ten && !G.menu.finish && G
 static int ten_row(void) { return G.menu.ten_set >= 0 && G.menu.ten_set < 5 ? G.menu.ten_set : G.menu.ten_level % 5; }
 
 const char *app_bgm(void) {
+  if (G.bgm_gap > 0) { /* (a restarted race: a frame of none, so its song starts over from its beginning) */
+    G.bgm_gap--;
+    return NULL;
+  }
   if (ten_music() && G.menu.ten_set == 5) return NULL; /* (NO BGM picked) */
   if (ten_music() && !G.ten_bgm_off) return TEN_LOOP[ten_row()][0]; /* (the loop it starts on) */
   return !G.in_menu && G.ten_bgm_off && !G.menu.finish ? NULL : menu_bgm(&G.menu, !G.in_menu);
@@ -2997,6 +3552,7 @@ static void menu_draw3d(void *ctx) {
   for (int k = 0; k < 3; ++k) rp.ambient[k] += render_look_get()->menu_car_ambient;
   /* all the cars at once, not each as it comes in (load_step hurries them meanwhile) */
   if (!scene_ready(s)) return;
+  glDepthMask(GL_TRUE);
   glClear(GL_DEPTH_BUFFER_BIT);
   wpk_scene *scene[MENU_MAX_CARS];
   for (int i = 0; i < s->n; ++i) {
@@ -3147,11 +3703,15 @@ static int mini_draw(void *ctx, float fade) {
   const menu_state *m = ctx;
   const int ticks = mini_ticks();
   int card = m->sel;
-  int ten = m->screen == MENU_TEN_COURSE, vs = m->screen == MENU_VS_AREA;
+  int ten = m->screen == MENU_TEN_COURSE, vs = m->screen == MENU_VS_AREA, st = m->screen == MENU_ST_RIVAL;
   if (vs) card = m->vs.item;
-  if (!G.mini.n_batch || card < 0 || card >= (vs ? MINI_VS_CARDS : ten ? MINI_TEN_CARDS : MINI_TA_CARDS)) return 0;
-  const mini_course *mc = vs ? &MINI_VS[card] : ten ? &MINI_TEN[card] : &MINI_TA[card];
+  if (st) card = menu_story_mini(m);
+  if (!G.mini.n_batch || card < 0 || card >= (st ? MINI_ST_CARDS : vs ? MINI_VS_CARDS : ten ? MINI_TEN_CARDS : MINI_TA_CARDS)) return 0;
+  const mini_course *mc = st ? &MINI_ST[card] : vs ? &MINI_VS[card] : ten ? &MINI_TEN[card] : &MINI_TA[card];
   if (!mc->on) return 0;
+  /* (a data folder from before the story's cards: its pack has fewer objects than the header names; nothing drawn rather than another's) */
+  if (mc->map >= G.mini_objects || mc->course >= G.mini_objects || mc->macula >= G.mini_objects || mc->gradation >= G.mini_objects ||
+      mc->runlight >= G.mini_objects) return 0;
   if (mc != G.mini_shown) {
     if (G.mini_shown) {
       memcpy(G.mini_from[0], G.mini_shown->eye, sizeof G.mini_from[0]);
@@ -3171,7 +3731,7 @@ static int mini_draw(void *ctx, float fade) {
     at[i] = G.mini_from[1][i] + (mc->at[i] - G.mini_from[1][i]) * k;
   }
   float aspect = (float)G.fb_w / (float)G.fb_h;
-  float fovy = 2.0f * atanf(tanf(mc->fov * 0.5f) / (4.0f / 3.0f)); /* (the map's own angle across: 30 degrees for Tokyo's and Fukuoka's, 73 for the others') */
+  float fovy = 2.0f * atanf(tanf(mc->fov * 0.5f) / (4.0f / 3.0f)); /* (the map's own angle across: 30 degrees for Tokyo's and Fukuoka's, 73 for the others', 30 for every map of the story's rival select) */
   mat4 proj = mat4_perspective(fovy, aspect, 5.0f, 20000.0f);
   const float up[3] = { 0, 1, 0 };
   mat4 view = mat4_look_at(eye, at, up);
@@ -3180,6 +3740,7 @@ static int mini_draw(void *ctx, float fade) {
   /* the fade as fog: black by 1 - fade wherever it is */
   render_params rp = { .fog_far = 1e7f * fade, .fog_near = 1e7f * fade - 1e7f, .range = { 1e9f, 1e9f, 1e9f },
                        .object_visible = G.mini_visible, .n_objects = MINI_OBJECTS };
+  glDepthMask(GL_TRUE);
   glClear(GL_DEPTH_BUFFER_BIT);
   render_begin(&rp);
   memset(G.mini_visible, 0, sizeof G.mini_visible);
@@ -3242,6 +3803,7 @@ static int tuned_muffler(int pack, int power, int handling) {
 #define TYRE_TREAD 2.2f
 static void effects_reset(void) {
   spark_reset();
+  trail_reset();
   junction_reset();
   for (int k = 0; k < SPARK_CARS; ++k) spark_tyre(k, G.car.tyre_radius[k], TYRE_TREAD);
   /* the backfire's exhausts: the player's car as it is dressed, the rivals' by their pack (a
@@ -3352,7 +3914,7 @@ static void movie_close(void) {
  * what both ends must compute alike for a race to stay in sync (the physics and car code the packets feed, the start, the track and ramp choice). A look,
  * a menu, an option, a fix that stays on one machine does not touch it. Bump it by one in the commit that makes such a change, and say why in the log
  * of docs/VERSUS.md "Protocol versions". The static asserts below hold the wire's own numbers: one that fails means the wire changed, so bump this. */
-#define VS_BUILD 171
+#define VS_BUILD 173
 /* and the car's special colour (menu ccolor: 0 its own) */
 #define VS_PROFILE_CC 21
 #define VS_PROFILE 22
@@ -3642,10 +4204,7 @@ static void vs_off(void) {
 /* host a game here: the host on UDP , this app's client on the loopback */
 static void vs_host_start(int online) {
   vs_off();
-  int host_rc = vs_host_open(G.vs_id, online);
-  int client_rc = host_rc == 0 ? net_open("127.0.0.1", vs_host_port(), G.vs_id) : -1;
-  if (host_rc != 0 || client_rc != 0) {
-    fprintf(stderr, "versus: hosting failed (host=%d, client=%d, port=%d)\n", host_rc, client_rc, vs_host_port());
+  if (vs_host_open(G.vs_id, online) != 0 || net_open("127.0.0.1", vs_host_port(), G.vs_id) != 0) {
     vs_off();
     snprintf(G.menu.vs.note, sizeof G.menu.vs.note, "COULD NOT START HOSTING: PORT IN USE OR BLOCKED");
     vs_last_set("COULD NOT HOST: NO FREE PORT");
@@ -3803,18 +4362,20 @@ static void vs_tune(menu_state *m, const net_lobby *l, double now) {
   int all = m->vs.tuned;
   for (int i = 0; i < m->vs.n; ++i)
     if (i != l->me) all &= l->player[i].status >= MENU_VS_TUNED && l->player[i].status < MENU_VS_TUNED + 2;
-  if ((all || now - G.vs_tune_at > VS_TUNE_LIMIT) && now - G.vs_day_started >= 2.0) {
+  if ((all || (!m->vs.free && now - G.vs_tune_at > VS_TUNE_LIMIT)) && now - G.vs_day_started >= 2.0) { /* (free drive: no time limit) */
     G.vs_day_started = now;
-    net_start(m->vs.ramp | m->vs.day_final << 7, m->vs.km, G.vs_song);
+    net_start(m->vs.ramp | m->vs.day_final << 7 | (m->timer_on && !m->vs.free ? 0 : 1) << 6, m->vs.km, G.vs_song); /* (bit 6: the host's TIME LIMIT off) */
   }
 }
 
+static int vsaway_done; /* (the MT3DX_VSAWAY test's trip is over) */
 static void vs_menu(void) {
   menu_state *m = &G.menu;
   double now = now_ms() * 1e-3;
   char name[NET_NAME + 1];
   vs_name(name, sizeof name);
-  if (m->screen != MENU_VS && m->screen != MENU_VS_AREA && m->screen != MENU_VS_MATCH && m->screen != MENU_VS_STAR &&
+  if (m->vs.away) m->vs.ready = 0; /* (out at the lobby's CHANGE CAR or CUSTOMIZE CAR: the game kept, NOT READY till back) */
+  if (m->screen != MENU_VS && m->screen != MENU_VS_AREA && m->screen != MENU_VS_MATCH && m->screen != MENU_VS_STAR && !m->vs.away &&
       !(m->screen == MENU_BGM && m->vs.day) && !(m->screen == MENU_SETTING && m->vs.tuning)) { /* left the screen */
     m->vs.tuning = m->vs.tuned = 0;
     if (net_is_open() || vs_host_is_open() || m->vs.n_found) vs_off();
@@ -3834,7 +4395,33 @@ static void vs_menu(void) {
       else if (m->vs.n_found > 0) m->vs.join = 1;
     }
     if (!strncmp(a, "host", 4) && m->vs.state == MENU_VS_LOBBY && !m->vs.area_go && m->vs.n >= (a[4] == ':' ? atoi(a + 5) : 2) && tick > 400) m->vs.start = 1; /* (the test players ready themselves, below) */
-    if (!strncmp(a, "join", 4) && m->vs.state == MENU_VS_LOBBY && !getenv("MT3DX_NOREADY")) m->vs.ready = 1;
+    if (!strncmp(a, "join", 4) && m->vs.state == MENU_VS_LOBBY && !getenv("MT3DX_NOREADY") && (!getenv("MT3DX_VSAWAY") || vsaway_done)) m->vs.ready = 1;
+  }
+  if (getenv("MT3DX_VSAWAY")) { /* test: MT3DX_VSAWAY=<1 CHANGE CAR | 2 CUSTOMIZE CAR>:<s in the lobby>:<s away>[:<garage car 1..>]: once, from the lobby and back
+                                * (MT3DX_VSAUTO=join readies only after it) */
+    static double in_at, away_at;
+    int done = vsaway_done;
+    int kind = 0, pick = 0;
+    double at = 0, len = 0;
+    sscanf(getenv("MT3DX_VSAWAY"), "%d:%lf:%lf:%d", &kind, &at, &len, &pick);
+    if (!done && !m->vs.away && m->vs.state == MENU_VS_LOBBY && m->screen == MENU_VS) {
+      if (!in_at) in_at = now;
+      if (now - in_at >= at) menu_vs_away(m, kind), away_at = now;
+    } else if (!done && m->vs.away && now - away_at >= len) {
+      menu_vs_away_done(m, pick);
+      vsaway_done = 1;
+    }
+  }
+  if (m->vs.free && m->screen == MENU_VS) { /* FREE DRIVE: this machine's own game, hosted and started at once (the area and time votes are its own) */
+    vs_host_solo(1);
+    if (m->vs.state == MENU_VS_OFF && !vs_host_is_open() && !m->vs.connect) m->vs.connect = 1;
+    if (m->vs.state == MENU_VS_LOBBY && m->vs.me == m->vs.host && !m->vs.area_go) {
+      m->vs.km = 99; /* (the longest a GO is taken with, net.c: 99 km) */
+      m->vs.area_go = 1;
+      fprintf(stderr, "free drive: the area vote\n");
+    }
+  } else if (!m->vs.free) {
+    vs_host_solo(0);
   }
   if (m->vs.connect) {
     int c = m->vs.connect;
@@ -3914,6 +4501,14 @@ static void vs_menu(void) {
   const net_lobby *l = net_lobby_now();
   if (l->connected) {
     if (m->vs.state == MENU_VS_CONNECTING) m->vs.state = MENU_VS_LOBBY, m->vs.ready = m->vs.auto_ready;    m->vs.n = l->n < MENU_VS_PLAYERS ? l->n : MENU_VS_PLAYERS;
+    { /* a player joins the lobby (turning2) or leaves it (error); this machine's own coming in is silent */
+      static int prev_n = -1;
+      if (m->vs.state != MENU_VS_LOBBY || G.vs_race) prev_n = -1;
+      else {
+        if (prev_n >= 0 && m->vs.n != prev_n) snd_effect(m->vs.n > prev_n ? "turning2" : "error", 1.0f);
+        prev_n = m->vs.n;
+      }
+    }
     m->vs.me = l->me;
     m->vs.host = l->host;
     m->vs.picker = vs_picker(l);
@@ -3991,7 +4586,8 @@ static void vs_menu(void) {
   if (m->vs.state == MENU_VS_LOBBY && net_take_go(&go)) {
     /* the time zone vote's result rides the ramp's top bit */
     int zone = go.ramp >> 7 & 1;
-    go.ramp &= 0x7f;
+    G.vs_timer_off = go.ramp >> 6 & 1; /* (and bit 6 the host's TIME LIMIT off) */
+    go.ramp &= 0x3f;
     m->zone = m->zones > 1 ? zone : 0;
     /* and the host's song (a host from before it: each its own) */
     if (go.song) menu_vs_song(m, go.song);
@@ -4263,6 +4859,7 @@ static void vs_left_check(void) {
     for (char *c = name; *c; ++c) *c = (char)toupper((unsigned char)*c);
     snprintf(G.vs_left_msg, sizeof G.vs_left_msg, "%s HAS DISCONNECTED.", name);
     G.vs_left_t = 1;
+    snd_effect("turning4", 1.0f); /* (a player leaves the race) */
     fprintf(stderr, "versus: %s left the race (%d of %d others gone)\n", name, G.vs_left_n, G.n_rival);
     if (G.vs_left_n >= G.n_rival) G.vs_forfeit = 1;
   }
@@ -4280,6 +4877,7 @@ static void vs_closed_draw(void) {
 }
 
 static void menu_frame(float dt, double frame_start) {
+  records_poll(); /* (a file put in the records folder with the game running) */
   glViewport(0, 0, G.fb_w, G.fb_h);
   glClearColor(0, 0, 0, 1);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -4360,7 +4958,8 @@ static void menu_frame(float dt, double frame_start) {
   if (G.pre_wait == (G.hd_maps ? PRE_WAIT_HD : PRE_WAIT_MAX))
     fprintf(stderr, "race title: loading still not done (track %d), starting\n", G.seen.track);
   G.menu.ready = all_in || G.pre_wait >= (G.hd_maps ? PRE_WAIT_HD : PRE_WAIT_MAX);
-  int go = menu_update(&G.menu, dt);
+  int go = G.restart ? 1 : menu_update(&G.menu, dt); /* (the pause menu's RESTART: the race starts again at once, the menus as they were) */
+  G.restart = 0;
   int vs = G.menu.screen == MENU_VS && G.menu.vs.state == MENU_VS_LOADING;
   /* the cars fly in first (MENU_VS_MATCH), once theirs are in, the course loading on under it
    *; then the loading page */
@@ -4406,11 +5005,18 @@ static void menu_frame(float dt, double frame_start) {
     G.menu.garage_changed = 0;
   }
   if (go) {
+    if (getenv("MT3DX_CARPICK")) { /* test: the race in the car whose name has this text (its first colour), whatever the card is */
+      for (int mk = 0; mk < CARDB_ALL; ++mk)
+        for (int ci = 0; ci < CARDB_NCARS[mk]; ++ci)
+          if (strstr(CARDB_CARS[mk][ci].label, getenv("MT3DX_CARPICK"))) G.menu.maker = mk, G.menu.car = ci, G.menu.color = 0, mk = CARDB_ALL, ci = 999;
+      fprintf(stderr, "test: the race's car is %s\n", CARDB_CARS[G.menu.maker][G.menu.car].label);
+    }
     const cardb_color *col = chosen_color();
     int power, handling;
     /* a story race runs on the story's tune (the card's), the time attack on the setting's */
     if (G.menu.game == MENU_GAME_STORY && !vs) menu_story_tune(&G.menu, &power, &handling);
     else menu_tune(&G.menu, &power, &handling);
+    if (getenv("MT3DX_FULLTUNE")) handling = CAR_TUNE_TOTAL - (power = CAR_TUNE_TOTAL / 2); /* (a test: the car fully tuned, balanced) */
     car_spec spec = { (unsigned)col->type, col->gears, { 0 }, (int)CARDB_TYRES[col->pack][6], power, handling };
     for (int i = 0; i < 6; ++i) spec.tyres[i] = CARDB_TYRES[col->pack][i];
     /* a race chosen before the course finished loading waits for the rest */
@@ -4505,6 +5111,7 @@ static void menu_frame(float dt, double frame_start) {
     /* the time attack's traffic (the course select's TRAFFIC key) */
     G.race_traffic = !ten && !vs && G.menu.game == MENU_GAME_TA && G.menu.ta_traffic;
     car_set_ta_traffic(G.race_traffic);
+    car_set_timer_off(vs ? G.vs_timer_off : !G.menu.timer_on); /* (GAME OPTIONS > TIME LIMIT; a versus takes the host's) */
     /* clRaceThread::finiStory's CSeq::End for the episode's race before this one (the sim still
      * holds it): a race suspended at the episode's distance saves its carry-over, which this one
      * starts from (the odometer, time, places and rivals: the B series, ytConfigStory's
@@ -4563,6 +5170,12 @@ static void menu_frame(float dt, double frame_start) {
       }
       /* the car's own engine sound, meters (morning or night) and gear pattern */
       snd_set_car((unsigned)col->type, power);
+      snd_set_rev_tone(G.menu.rev_tone_on); /* (GAME OPTIONS > ROTARY BUZZER) */
+      { /* GRAPHICS > DRAW DISTANCE: the maps' draw ranges and the far plane */
+        const int s = G.menu.view_far >= 0 && G.menu.view_far < MENU_FAR_STEPS ? G.menu.view_far : 0;
+        for (int i = 0; i < 3; ++i) G.rp.range[i] = G.range_base[i] * MENU_FAR_K[s];
+        G.view_far = 20000.0f * MENU_FAR_K[s];        if (s) fprintf(stderr, "graphics: draw distance x%.1f (ranges %.0f %.0f %.0f, far %.0f)\n", MENU_FAR_K[s], G.rp.range[0], G.rp.range[1], G.rp.range[2], G.view_far);
+      }
       hud_set_tune(car_tune_hp(CARDB_CARS[G.menu.maker][G.menu.car].hp, power), car_tune_grade(power, handling));
       hud_set_class(G.menu.class_car[G.menu.maker][menu_slot(&G.menu)]);
       hud_set_card(menu_title(&G.menu), G.menu.name);
@@ -4584,6 +5197,7 @@ static void menu_frame(float dt, double frame_start) {
         hud_set_story_rivals(chara, shown, n, G.menu.story_sel);
       }
       hud_set_ten(ten ? G.menu.ten_level : -1);
+      hud_set_free_drive(vs && G.menu.vs.free);
       {
         /* a versus: the other machines' boxes (clJoinConsole), in PCB order as car_set_versus has
          * them (a car this app does not know: its own, as the race has it); the tune's steps
@@ -4730,6 +5344,79 @@ static void draw_race_cars(const car_state *c, const mat4 *vp, const float *eye_
     eye_in(&m, eye_pos, eye);
     if (G.traffic[t->model].n_batch) wpk_draw(&G.traffic[t->model], vp, &m, eye, pass, rp);
   }
+  for (int i = 0; i < c->n_oncomer; ++i) { /* the oncoming lane's cars: the traffic's models (clOnComerCarManager loads the same data/othercar/LOD_*) */
+    const car_traffic *t = &c->oncomer[i];
+    mat4 m;
+    memcpy(m.m, t->body, sizeof m.m);
+    if (far > 0.0f && !near_eye(m.m, eye_pos, far)) continue;
+    float eye[3];
+    eye_in(&m, eye_pos, eye);
+    if (G.traffic[t->model].n_batch) wpk_draw(&G.traffic[t->model], vp, &m, eye, pass, rp);
+  }
+  const float glass_was = rp->over_glass;
+  rp->over_glass = 0; /* (no car window reflection on a glow) */
+  for (int i = 0; i < c->n_oncomer; ++i) { /* the oncoming cars' headlights (stagefx_lamp: clOnComerCarManager's car_frontlight2, SRC_ALPHA, ONE) */
+    const car_traffic *t = &c->oncomer[i];
+    if (far > 0.0f && !near_eye(t->body, eye_pos, far)) continue;
+    for (int side = 0; side < 2; ++side) {
+      mat4 m;
+      const wpk_scene *s = stagefx_lamp(t->model, side, t->body, t->lamp, m.m);
+      if (!s) continue;
+      float eye[3];
+      eye_in(&m, eye_pos, eye);
+      wpk_draw(s, vp, &m, eye, pass, rp);
+    }
+  }
+  { /* MT3DX_LAMPTEST=<size> (a test): the oncoming cars' headlights on the player's car turned round (facing the chase camera), its NZE121 places */
+    static float test = -1.0f;
+    if (test < 0.0f) test = getenv("MT3DX_LAMPTEST") ? (float)atof(getenv("MT3DX_LAMPTEST")) : 0.0f;
+    float back[16];
+    memcpy(back, c->body, sizeof back);
+    for (int j = 0; j < 3; ++j) back[j] = -back[j], back[8 + j] = -back[8 + j];
+    for (int side = 0; test > 0.0f && side < 2; ++side) {
+      mat4 m;
+      const wpk_scene *s = stagefx_lamp(0, side, back, test, m.m);
+      if (!s) continue;
+      float eye[3];
+      eye_in(&m, eye_pos, eye);
+      wpk_draw(s, vp, &m, eye, pass, rp);
+    }
+  }
+  rp->over_glass = glass_was;
+  { /* what goes by along its route (stagefx.c: the planes, trains, airships, boats): scenery, so no car window reflection; blended between steps as the cars are */
+    const float glass = rp->over_glass, t = G.interp ? G.interp_alpha : 1.0f, long_range = rp->range[WPK_LONG];
+    rp->over_glass = 0;
+    rp->range[WPK_LONG] = 1e9f; /* (the arcade links them into the race view (clRenderViewManager::link(2, ..)): only the camera's far plane cuts them) */
+    for (int i = 0; i < stagefx_count(); ++i) {
+      mat4 m;
+      const wpk_scene *s;
+      if (!stagefx_shown(i, t, m.m, &s)) continue;
+      { /* MT3DX_STAGEFX_PIN=<i>[:<k>] (a test): object i ahead of the player's car, k (default 8) times the camera's distance, its own size and turn */
+        static int pin = -2;
+        static float k = 8.0f;
+        if (pin == -2) {
+          const char *e = getenv("MT3DX_STAGEFX_PIN");
+          pin = e ? atoi(e) : -1;
+          if (e && strchr(e, ':')) k = (float)atof(strchr(e, ':') + 1);
+        }
+        if (i == pin) {
+          const float dx = c->body[12] - eye_pos[0], dz = c->body[14] - eye_pos[2], d = sqrtf(dx * dx + dz * dz) + 1e-6f;
+          m.m[12] = c->body[12] + dx * k, m.m[13] = c->body[13] + d * k * 0.3f, m.m[14] = c->body[14] + dz * k;
+        }
+      }
+      { /* MT3DX_STAGEFX_LOG: where it is from the eye, every 2 s */
+        static int dbg = -1, n;
+        if (dbg < 0) dbg = getenv("MT3DX_STAGEFX_LOG") != NULL;
+        if (dbg && pass == 0 && (n++ % 240) == 0)
+          fprintf(stderr, "stagefx: %d at %.0f %.0f %.0f, eye %.0f %.0f %.0f\n", i, m.m[12], m.m[13], m.m[14], eye_pos[0], eye_pos[1], eye_pos[2]);
+      }
+      float eye[3];
+      eye_in(&m, eye_pos, eye);
+      wpk_draw(s, vp, &m, eye, pass, rp);
+    }
+    rp->over_glass = glass;
+    rp->range[WPK_LONG] = long_range;
+  }
   rp->over_glass = 0;
   /* the cars' environment map is the frame itself, as it stands before the player's own car (the arcade's upper-screen comment: "or it would see
    * itself"): the street, the rivals, the traffic; the own car then reads it. (With render_hq it is the last frame, render_blur_begin.) */
@@ -4831,7 +5518,7 @@ static void draw_backmirror(const car_state *c, int movie) {
       render_blend_pass(pass == WPK_BLEND);
       wpk_draw(sky, &sky_vp, &sky_m, sky_eye, pass, &sky_rp);
     }
-    render_blend_pass(0);
+    render_blend_pass(0); /* (depth writes on: the clear keeps to the mask) */
     glClear(GL_DEPTH_BUFFER_BIT);
     rp.draws += sky_rp.draws;
     rp.triangles += sky_rp.triangles;
@@ -4913,6 +5600,8 @@ typedef struct {
   int view; /* (the camera view it was seen from: a change is a cut, not a blend) */
   int n_traffic;
   struct { int model; float body[16]; } traffic[CAR_TRAFFIC];
+  int n_oncomer;
+  car_traffic oncomer[CAR_ONCOMER]; /* (blended by id) */
   int rival_shown[CAR_RIVALS];
   float rival_body[CAR_RIVALS][16], tyre[4][16], rival_tyre[CAR_RIVALS][4][16];
 } car_pose;
@@ -4922,6 +5611,8 @@ static void pose_get(const car_state *c, car_pose *p) {
   memcpy(p->pos, c->pos, sizeof p->pos), memcpy(p->cam_pos, c->cam_pos, sizeof p->cam_pos), p->view = c->view;
   p->n_traffic = c->n_traffic < CAR_TRAFFIC ? c->n_traffic : CAR_TRAFFIC;
   for (int i = 0; i < p->n_traffic; ++i) p->traffic[i].model = c->traffic[i].model, memcpy(p->traffic[i].body, c->traffic[i].body, sizeof p->traffic[i].body);
+  p->n_oncomer = c->n_oncomer < CAR_ONCOMER ? c->n_oncomer : CAR_ONCOMER;
+  memcpy(p->oncomer, c->oncomer, sizeof p->oncomer[0] * (size_t)p->n_oncomer);
   memcpy(p->rival_shown, c->rival_shown, sizeof p->rival_shown), memcpy(p->rival_body, c->rival_body, sizeof p->rival_body);
   memcpy(p->tyre, c->tyre, sizeof p->tyre), memcpy(p->rival_tyre, c->rival_tyre, sizeof p->rival_tyre);
 }
@@ -4930,6 +5621,7 @@ static void pose_set(car_state *c, const car_pose *p) {
   memcpy(c->body, p->body, sizeof p->body), memcpy(c->cam_view, p->cam_view, sizeof p->cam_view), memcpy(c->mirror_view, p->mirror_view, sizeof p->mirror_view);
   memcpy(c->pos, p->pos, sizeof p->pos), memcpy(c->cam_pos, p->cam_pos, sizeof p->cam_pos);
   for (int i = 0; i < p->n_traffic; ++i) memcpy(c->traffic[i].body, p->traffic[i].body, sizeof p->traffic[i].body);
+  for (int i = 0; i < p->n_oncomer && i < c->n_oncomer; ++i) memcpy(c->oncomer[i].body, p->oncomer[i].body, sizeof p->oncomer[i].body);
   memcpy(c->rival_body, p->rival_body, sizeof p->rival_body);
   memcpy(c->tyre, p->tyre, sizeof p->tyre), memcpy(c->rival_tyre, p->rival_tyre, sizeof p->rival_tyre);
 }
@@ -5011,6 +5703,9 @@ static void pose_blend(car_pose *out, const car_pose *a, const car_pose *b, floa
   }
   for (int i = 0; i < b->n_traffic && i < a->n_traffic; ++i)
     if (a->traffic[i].model == b->traffic[i].model) mat_blend(out->traffic[i].body, a->traffic[i].body, b->traffic[i].body, t);
+  for (int i = 0; i < b->n_oncomer; ++i) /* (the oncoming lane's by id: the list closes up as a car leaves) */
+    for (int j = 0; j < a->n_oncomer; ++j)
+      if (a->oncomer[j].id == b->oncomer[i].id && a->oncomer[j].model == b->oncomer[i].model) mat_blend(out->oncomer[i].body, a->oncomer[j].body, b->oncomer[i].body, t);
   for (int k = 0; k < CAR_RIVALS; ++k) {
     if (!a->rival_shown[k] || !b->rival_shown[k]) continue;
     mat_blend(out->rival_body[k], a->rival_body[k], b->rival_body[k], t);
@@ -5033,13 +5728,15 @@ static int want_smooth(void) {
   static int env = -2;
   if (env == -2) env = getenv("MT3DX_INTERP") ? atoi(getenv("MT3DX_INTERP")) : -1;
   if (env >= 0) return env;
+  if (!G.menu.smooth_on) return 0; /* (GAME OPTIONS > GRAPHICS > SMOOTH MOTION off: the arcade's own 60 Hz game, whatever the screen and the player) */
   if (force_smooth) return 1; /* (a player that cannot show a 60 Hz game on a faster screen: ANGLE's swap interval 2 gave 37 fps) */
-  if (!G.menu.smooth_on) return 0; /* (GAME OPTIONS > GRAPHICS > SMOOTH MOTION off) */
   float hz = display_hz > 0 ? display_hz : disp_dt > 0 ? 1.0f / disp_dt : 60.0f; /* (the PC player shows the menus at 60 on a 120 Hz screen: the screen's own rate counts) */
   return fabsf(hz - 60.0f) > 3.0f || G.vs_race;
 }
 
 int app_smooth(void) { return G.interp; }
+/* a race run as the arcade's 60 Hz game (smooth motion off) */
+int app_unsmooth_race(void) { return !G.in_menu && !G.interp; }
 
 /* The time a frame moves the picture by. The frames' own lengths (the clock at each frame's start) are not when they were shown: a PC that queues frames starts several in
  * 7 ms, then waits, and the display shows them all one refresh apart; so the car moved by the clock's time went too slowly for those frames and then too fast. The display's
@@ -5064,8 +5761,16 @@ void app_frame(float dt) {
     if (forced < 0) forced = getenv("WMMT_LODBIAS") != NULL;
     if (G.console && !forced) render_lod_bias(menu_mip_bias(&G.menu));
   }
-  snd_set_volume(master_level(), (float)G.menu.vol[1] * 0.1f, (float)G.menu.vol[3] * 0.1f); /* (OPTION > VOLUME) */
-  snd_set_balance((float)G.menu.vol[4] * 0.2f, (float)G.menu.vol[5] * 0.2f); /* (its ENGINE and TURBO rows: 5 = 1.0) */
+  { /* ANISOTROPIC FILTERING: the textures loaded from now on (those up already keep theirs till the next start); WMMT_ANISO keeps its say */
+    static int applied = -1;
+    const int a = G.menu.aniso >= 0 && G.menu.aniso <= 4 ? G.menu.aniso : 4;
+    if (G.console && !getenv("WMMT_ANISO") && a != applied) {
+      render_aniso((float)MENU_ANISO[a]);
+      if (applied >= 0) fprintf(stderr, "graphics: anisotropic filtering %dx\n", MENU_ANISO[a]);
+      applied = a;
+    }
+  }
+  app_volume_now();
   G.frame_start = frame_start;
   render_look_poll();
   anm_trim();
@@ -5164,6 +5869,7 @@ void app_frame(float dt) {
       snd_quiet();
       hud_init(&G.hud, G.hud.screen_w, G.hud.screen_h);
       G.story_race = 0;
+      car_carry_gear(0);
       menu_ending_done(&G.menu);
       G.in_menu = 1;
       if (G.perf) fflush(G.perf);
@@ -5173,6 +5879,28 @@ void app_frame(float dt) {
   }
   int movie = G.movie_len > 0 || ending;
   /* the pause menu: the race stands still under it (not once the race has stopped running) */
+  { /* test: MT3DX_VSPAUSE=<n> presses the pause at a versus race's frame n and leaves it after 10 s (the pilot drives the car meanwhile) */
+    static int pf = -2, held;
+    if (pf == -2) pf = getenv("MT3DX_VSPAUSE") ? atoi(getenv("MT3DX_VSPAUSE")) : 0;
+    if (pf > 0 && G.vs_race && !movie) {
+      if (!G.paused && G.race_frames == pf) G.hud.pause_pressed = 1;
+      if (G.paused && ++held == 600) G.paused = 0, G.hud.pause_pressed = 0;
+    }
+  }
+  { /* test: MT3DX_PAUSEAT=<n>[:<choice>] presses the pause at a race's frame n; the choice (0 continue, 1 restart, 2 exit) is decided 3 s later
+     * (none: it stays up; 10 + k: k chosen after 1 s and left up). The restart starts the race over once: a second pause is not pressed */
+    static int pf = -2, choice = -1, done, held;
+    if (pf == -2) {
+      const char *e = getenv("MT3DX_PAUSEAT");
+      pf = e ? atoi(e) : 0;
+      if (e && strchr(e, ':')) choice = atoi(strchr(e, ':') + 1);
+    }
+    if (pf > 0 && !G.vs_race && !movie) {
+      if (!G.paused && !done && G.race_frames == pf) G.hud.pause_pressed = 1, done = 1, held = 0;
+      if (G.paused && choice >= 10 && ++held == 60) menu_pause_select(&G.menu, choice - 10); /* (10 + k: k chosen, not decided) */
+      else if (G.paused && choice >= 0 && choice < 10 && ++held == 180) menu_pause_choose(&G.menu, choice);
+    }
+  }
   if (!movie && G.hud.pause_pressed && !G.paused && !G.menu.finish && G.car.race.state == CAR_RACE_RUN) {
     G.paused = 1;
     hud_init(&G.hud, G.hud.screen_w, G.hud.screen_h); /* let go of the pedals and the wheel */
@@ -5187,6 +5915,7 @@ void app_frame(float dt) {
       else if (now_ms() - t0 > after * 1000.0) {
         fprintf(stderr, "test: leaving the race after %d s\n", after);
         G.story_race = 0;
+        car_carry_gear(0);
         hud_init(&G.hud, G.hud.screen_w, G.hud.screen_h);
         G.in_menu = 1;
         if (G.perf) fflush(G.perf);
@@ -5203,8 +5932,24 @@ void app_frame(float dt) {
        * over from its first race) */
       G.paused = 0;
       G.story_race = 0;
+      car_carry_gear(0);
       hud_init(&G.hud, G.hud.screen_w, G.hud.screen_h);
       G.in_menu = 1;
+      if (G.perf) fflush(G.perf);
+      menu_frame(0, frame_start);
+      return;
+    }
+    if (r == MENU_RESTART) {
+      /* the screen is black: the race again from its start, as the menus started it (the same course, car, rivals and time zone; a story select from
+       * its first race, a 10-in-a-row from its first rival); nothing of this run counts (no result, no records, the win streak as it was) */
+      fprintf(stderr, "race: restarted from the pause menu\n");
+      G.paused = 0, G.hud.pause_pressed = 0;
+      G.story_race = 0;
+      car_carry_gear(0);
+      hud_init(&G.hud, G.hud.screen_w, G.hud.screen_h);
+      G.in_menu = 1;
+      G.restart = 1;
+      G.bgm_gap = 1;
       if (G.perf) fflush(G.perf);
       menu_frame(0, frame_start);
       return;
@@ -5274,6 +6019,7 @@ void app_frame(float dt) {
    * and then ran no step one frame and two the next, a visible hitch.) */
   double t0 = now_ms();
   if (G.race_frames == 0) G.interp = want_smooth() && !ending, G.interp_acc = 0, pose_prev_ok = 0; /* (a race is drawn smooth or not from its first frame to its last) */
+  if (G.race_frames == 0) stagefx_start(G.track_zone == 1, G.track_city == CAR_NAGOYA); /* (nothing going by yet; the night's models at night) */
   int steps;
   if (G.interp) { /* smooth motion: the steps on the clock's time, the picture blended between the last two (a versus client's clock a little fast or slow to follow the host's) */
     G.interp_acc += frame_time(dt) * 60.0f * vs_rate();
@@ -5283,6 +6029,21 @@ void app_frame(float dt) {
     fast_display = 1;
   } else {
     steps = arcade_steps(dt);
+    /* Out of a run of catch-up frames: a frame late by a refresh runs two steps the next, and two steps (the physics' twice, some 7 ms on
+     * the Retroid) with a frame grown heavy could cost more than the refresh too: late again, two steps again, 30 fps for the rest of the race
+     * though one step a frame fitted (a story race on Tokyo's night, 13 ms a frame with one step, 19 with two). After three such frames in
+     * a row one runs a single step: the game gives up a 60th of a second once and is back at one step a frame. A device that cannot keep 60
+     * at all tries it again only every 2 s (at most a 120th of the game's time given up). Not in a versus: it keeps the others' pace. */
+    static int catchup, since_drop = 1000;
+    since_drop++;
+    catchup = steps >= 2 ? catchup + 1 : 0;
+    if (catchup >= 3 && since_drop >= 120 && !G.vs_race && !fast_display && !getenv("MT3DX_NOBREAK")) {
+      if (G.perf) fprintf(G.perf, "%7.2fs frame rate: %d frames in a row ran %d steps: one step this frame, to get back to one a frame\n",
+                          G.race_time, catchup, steps);
+      fprintf(stderr, "frame rate: %d frames in a row ran %d steps at %.1f s: one step this frame, to get back to one a frame\n", catchup, steps,
+              (double)G.race_time);
+      steps = 1, catchup = 0, since_drop = 0;
+    }
   }
   /* the first frames' dt holds the race start and its first draw, not driving time */
   if ((steps < 1 && !fast_display) || G.race_frames < 2) steps = 1;
@@ -5342,12 +6103,18 @@ void app_frame(float dt) {
   pend_up |= in.shift_up, pend_down |= in.shift_down;
   if (in.gear) pend_gear = in.gear;
   in.shift_up = pend_up, in.shift_down = pend_down, in.gear = pend_gear;
-  { static int ev = -2; if (ev == -2) ev = getenv("MT3DX_SHAKE") ? atoi(getenv("MT3DX_SHAKE")) : -1; int sh = ev >= 0 ? ev : G.menu.cam_shake; if (ev < 0 && G.interp && G.camera && sh > 1) sh = 1; /* (the roof view's eye jolts a metre forward and back over the road's bumps; shown smoothly at 120 Hz that is a wobble that makes people sick, where 60 frames a second hides it: in smooth motion its jolts are nearly all taken out, the option taking the rest) */ car_shake(sh), car_shake_slow(ev < 0 && G.interp && G.camera); } /* (MT3DX_SHAKE=n: this run's camera shake, whatever the option says) */
-  if (G.flash_on && (!G.vs_race || (G.car.lamp_tick - G.flash_t0) / 6 >= 6)) G.flash_on = 0; /* (three blinks of 0.2 s: off 0.1 s, on 0.1 s) */
+  { static int ev = -2; if (ev == -2) ev = getenv("MT3DX_SHAKE") ? atoi(getenv("MT3DX_SHAKE")) : -1; int sh = ev >= 0 ? ev : G.menu.cam_shake; /* (the roof view is the arcade's own camera in smooth motion too: not blended between steps (interp_alpha below), and not held on the car, so its shake is as at 60 Hz, by this option) */ car_shake(sh), car_shake_slow(0); } /* (MT3DX_SHAKE=n: this run's camera shake, whatever the option says) */
+  if (G.flash_on && (G.car.lamp_tick - G.flash_t0) / 6 >= 6) G.flash_on = 0; /* (three blinks of 0.2 s: off 0.1 s, on 0.1 s) */
   in.flash = G.flash_on && !G.paused && ((G.car.lamp_tick - G.flash_t0) / 6) % 2 == 0;
   for (int i = 0; i < steps; ++i) {
     if (G.interp && i == steps - 1) pose_get(&G.car, &pose_prev), pose_prev_ok = 1; /* (the state the last step starts from) */
     if (G.ten_white && ++G.ten_white > 1 + TEN_WHITE_HOLD + TEN_WHITE_FADE) G.ten_white = 0;
+    { /* test: MT3DX_WARPTEST=n puts the car back at its first point at the race's frame n, at its speed (up to 120 km/h), as a cutscene's restart does: the gear must stay */
+      static int warp = -2;
+      if (warp == -2) warp = getenv("MT3DX_WARPTEST") ? atoi(getenv("MT3DX_WARPTEST")) : -1;
+      if (warp > 0 && G.race_frames == warp && i == 0) fprintf(stderr, "warp test: car_reset at frame %d\n", warp), car_reset(&G.car);
+    }
+    car_autopilot(G.paused && G.vs_race); /* (a versus runs on under its pause menu: the pilot drives it) */
     car_update(&G.car, &in);
     pend_up = pend_down = pend_gear = 0;
     haptic_set_levels(G.menu.rum);
@@ -5358,8 +6125,37 @@ void app_frame(float dt) {
     /* clCarEffectManager::update's sparks, each car's */
     spark_step(0, G.car.body, &G.car.effect);
     junction_step(&G.car.race, G.vs_race && G.car.race.play_state == 2 && G.car.race.countdown <= 0.0f);
+    stagefx_player(car_kmh(&G.car), G.menu.game == MENU_GAME_TA && G.rival < 0 && !G.vs_race && !G.n_ten ? car_course_id(G.race_course) : -1,
+                   sqrtf(G.car.effect.vel[0] * G.car.effect.vel[0] + G.car.effect.vel[1] * G.car.effect.vel[1] + G.car.effect.vel[2] * G.car.effect.vel[2])); /* (the speed cameras', the shooting stars' and the Hakone birds' speeds) */
+    stagefx_step(G.car.race.play_state == 2, G.car.race.place, G.car.race.place_at, G.car.body + 12); /* (clStageEffectObjectManager::update: the place wakes what goes by) */
+    if (stagefx_orvis_fired()) hud_orvis_flash(); /* (a speed camera passed fast enough) */
     for (int k = 0; k < CAR_RIVALS; ++k)
       spark_step(1 + k, G.car.rival_body[k], G.car.rival_shown[k] ? &G.car.rival_effect[k] : NULL);
+    static unsigned fd_steps; /* (free drive's log, every 10 s of steps) */
+    /* FREE DRIVE's road: its GO's 99 km (net.c's most) made 999 once it runs, and again whenever under 10 km are left (test: MT3DX_FREEGOAL=<km> the first) */
+    static int fd_goal; /* (this run's goal moves) */
+    if (!G.menu.vs.free || G.car.race.play_state < 2) fd_goal = 0;
+    else if (G.car.race.play_state == 2 && (!fd_goal || G.car.race.remain < 10000.0f))
+      car_goal_ahead(!fd_goal++ && getenv("MT3DX_FREEGOAL") ? (float)atof(getenv("MT3DX_FREEGOAL")) : 999.0f);
+    if (G.menu.vs.free && ++fd_steps % 600 == 300) fprintf(stderr, "free drive: %d traffic cars, %.1f km to the goal\n", G.car.n_traffic, (double)G.car.race.remain / 1000.0);
+    static int km_log = -1, km_steps; /* (test: MT3DX_KMLOG=1 the km left and the car's place every second of a race) */
+    if (km_log < 0) km_log = getenv("MT3DX_KMLOG") != NULL;
+    if (km_log && ++km_steps % 60 == 0)
+      fprintf(stderr, "km: %.2f left, car %.0f %.0f %.0f, %.1f s\n", (double)G.car.race.remain / 1000.0, G.car.pos[0], G.car.pos[1], G.car.pos[2],
+              now_ms() / 1000.0);
+    static int jct_was; /* (a versus' junctions: when each is up for deciding and which way it went) */
+    if ((G.vs_race || G.menu.vs.free) && G.car.race.jct_state != jct_was) {
+      jct_was = G.car.race.jct_state;
+      fprintf(stderr, "versus junction: state %d (areas %d %d), %.2f km to the goal\n", jct_was, G.car.race.jct_area[0], G.car.race.jct_area[1],
+              (double)G.car.race.remain / 1000.0);
+    }
+    /* the tail lamps' trails (CTailLampTrail, each car's lamp source: clRaceThread::race lets them make trail while racing) */
+    if (G.menu.trail_on) {
+      trail_step(0, G.car.body, G.race_pack, G.aero_set, G.car.cam_view, 0); /* (not the player's own car: only the others leave trails) */
+      for (int k = 0; k < CAR_RIVALS && 1 + k < TRAIL_SLOTS; ++k)
+        trail_step(1 + k, G.car.rival_body[k], G.rival_pack[k], G.vs_race ? G.rival_dress[k].aero : 0, G.car.cam_view,
+                   G.car.rival_shown[k] && G.rival_model[k] && k < G.n_rival);
+    }
     hud_ten_cutin(&G.car.race, 1);
     car_cutin_update();
     hud_story_cut_step();
@@ -5405,7 +6201,7 @@ void app_frame(float dt) {
     G.ten_rival_on = race->ten_rival;
     snd_menu(race->ten_rival == G.n_ten - 1 ? SND_APPROACH3 : SND_APPROACH2);
   }
-  if (race->extended > 0) {
+  if (race->extended > 0 && !car_timer_off()) { /* (TIME LIMIT off: no TIME EXTEND, the time stays 999) */
     snd_menu(SND_TIME_EXTEND);
     hud_time_extend(race->total);
   }
@@ -5438,6 +6234,7 @@ void app_frame(float dt) {
   G.sign_t -= steps;
   if (race->state == CAR_RACE_RUN && race->countdown <= 0.0f) {
     G.top_kmh = fmaxf(G.top_kmh, car_kmh(&G.car));
+    if (getenv("MT3DX_OWNSEL") && G.menu.own_sel < 0 && G.menu.n_own > 0) G.menu.own_sel = atoi(getenv("MT3DX_OWNSEL")) % G.menu.n_own; /* test: a card in hand (the test saves have none) */
     /* the card's mileage */
     if (G.menu.own_sel >= 0 && G.menu.own_sel < G.menu.n_own) G.menu.own[G.menu.own_sel].odo += car_kmh(&G.car) / 3.6 * steps / 60.0;
   }
@@ -5468,15 +6265,18 @@ void app_frame(float dt) {
       /* a select with a second race (clEffStoryType's periods: select 0 runs series 24, then 25
        * against the Z31 and the Blackbird) goes on to it; the last race's WIN moves the story on */
       int pick = G.menu.story_pick;
+      if (getenv("MT3DX_STORY_WIN")) race->won = getenv("MT3DX_STORY_WIN")[0] != '0'; /* test: the race is won (or lost with 0), whatever the rival did */
       int next = race->won && RIVALDB[G.rival].select == pick ? story_next_race(pick, G.story_race) : -1;
       int fade = next >= 0 && pick >= 0 && pick < STORYRACE_SELECTS && G.story_race < 5 ? STORYRACE_FADE[pick][G.story_race] : 0;
       menu_finish_open(&G.menu, goal, NULL);
-      menu_finish_story(&G.menu, race->won, next >= 0, race->gap, fade);
+      menu_finish_story(&G.menu, race->won, next >= 0, race->gap, fade, race->total);
       if (next >= 0) {
+        car_carry_gear(1);
         G.story_race++;
         menu_story_song(&G.menu, G.story_race);
       } else {
         G.story_race = 0;
+        car_carry_gear(0);
         /* the points first: whether the episode was cleared before counts */
         int units = menu_story_points(&G.menu, race->won && RIVALDB[G.rival].select == pick);
         menu_story_lost(&G.menu, race->won && RIVALDB[G.rival].select == pick);
@@ -5491,6 +6291,7 @@ void app_frame(float dt) {
         /* getStorySuccessiveVictoryCount: the episodes won in a row */
         short *streak = &G.menu.st_streak_car[G.menu.maker][menu_slot(&G.menu)];
         *streak = cleared ? (short)(*streak < 30000 ? *streak + 1 : *streak) : 0;
+        if (getenv("MT3DX_STORY_STREAK") && cleared) *streak = (short)atoi(getenv("MT3DX_STORY_STREAK")); /* test: this many wins in a row with this one */
         G.menu.finish_streak = *streak; /* (the WIN result's "N WINS") */
         title_race_over(TITLE_STORY, cleared, race, G.race_course, 0);
         garage_save();
@@ -5527,7 +6328,7 @@ void app_frame(float dt) {
   double t1 = now_ms();
 
   /* smooth motion: the poses drawn are the blend between the last two steps (put back below) */
-  G.interp_alpha = G.interp && pose_prev_ok && !G.paused && !frozen && !G.goal_hold ? G.interp_acc : 1.0f; /* (a movie's cameras and cars too: its cuts are jumps, left as they are) */
+  G.interp_alpha = G.interp && pose_prev_ok && !G.paused && !frozen && !G.goal_hold && !G.camera ? G.interp_acc : 1.0f; /* (the roof view, camera 1, is drawn at each step as it is: the arcade's camera, shake and all, which blending and the lock on the car both took away or made jump) */ /* (a movie's cameras and cars too: its cuts are jumps, left as they are) */
   if (G.interp_alpha < 1.0f) {
     car_pose blended;
     pose_get(&G.car, &pose_real);
@@ -5565,8 +6366,8 @@ void app_frame(float dt) {
   float aspect = (float)G.fb_w / (float)G.fb_h;
   /* the arcade's view across 4:3; a wider screen sees more at the sides */
   float fovy = 2.0f * atanf(tanf(c->cam_fov * 0.5f) / (4.0f / 3.0f));
-  mat4 proj = mat4_perspective(fovy, aspect, c->cam_near, 20000.0f);
-  render_hq_view(c->cam_near, 20000.0f, tanf(fovy * 0.5f) * aspect, tanf(fovy * 0.5f));
+  mat4 proj = mat4_perspective(fovy, aspect, c->cam_near, G.view_far); /* (20000, the arcade's, unless DRAW DISTANCE is farther) */
+  render_hq_view(c->cam_near, G.view_far, tanf(fovy * 0.5f) * aspect, tanf(fovy * 0.5f));
   mat4 view;
   memcpy(view.m, c->cam_view, sizeof view.m);
   mat4 vp = mat4_mul(proj, view);
@@ -5636,6 +6437,13 @@ void app_frame(float dt) {
       wpk_draw(sky, &sky_vp, &sky_m, sky_eye, pass, &sky_rp);
     }
     render_blend_pass(0);
+    if (!movie) { /* (the birds and the shooting stars: the arcade links them to the sky box's view, mask 1, drawn first and to 600000) */
+      const mat4 sky_proj = mat4_perspective(fovy, aspect, 100.0f, 600000.0f);
+      stagefx_draw_sky(&sky_proj, &view, G.interp ? G.interp_alpha : 1.0f, &sky_rp);
+    }
+    /* (a clear keeps to the depth mask: the birds' and shooting stars' sprites leave it off, and the sky's depth stayed, its far dome nearer by the
+     * map's own depth than the map's buildings past some 5 km, which were cut off and came and went as the birds did) */
+    glDepthMask(GL_TRUE);
     glClear(GL_DEPTH_BUFFER_BIT);
   }
   SEG_END(SEG_SKY);
@@ -5644,7 +6452,13 @@ void app_frame(float dt) {
   for (int pass = 0; pass < WPK_PASSES; ++pass) {
     render_blend_pass(pass == WPK_BLEND);
     wpk_draw(&G.track, &vp, &ident, c->cam_pos, pass, &G.rp);
+    if (G.track_city == CAR_HAKONE) { /* (Hakone's boards: their chevrons' chase, hk_arrow_uv) */
+      float u, v;
+      hk_arrow_uv(G.rp.time, &u, &v);
+      G.rp.uv_shift[0] = u, G.rp.uv_shift[1] = v;
+    }
     wpk_draw(&G.arrows[G.track_zone], &vp, &ident, c->cam_pos, pass, &G.rp);
+    G.rp.uv_shift[0] = G.rp.uv_shift[1] = 0;
     draw_race_cars(c, &vp, c->cam_pos, pass, movie, CAM_CHASE() || movie, G.phone ? PHONE_TRAFFIC_FAR : 0.0f, &G.rp);
     if (pass == WPK_CUTOUT) draw_shadows(&vp, &car_m);
     SEG_END(SEG_OPAQUE + pass);
@@ -5674,6 +6488,7 @@ void app_frame(float dt) {
       if (c->rival_shown[i] && (movie || c->rival_spot[i]) && (movie ? G.movie_model[i] : G.rival_model[i]) && (movie || i < G.n_rival))
         lights_draw_halos(&proj, &view, c->rival_body[i], movie ? G.movie_pack[i] : G.rival_pack[i], G.vs_race ? G.rival_dress[i].aero : 0, &G.rp);
   }
+  if (!movie && G.menu.trail_on) trail_draw(&proj, &G.rp); /* (the tail lamps' trails: kept in the camera's space) */
   /* the car's under neon (clCarDisp::update: clNeon::setPosture with the car's frame at its
    * hubs' mean height) */
   if ((CAM_CHASE() || movie) && G.menu.neon[G.menu.maker][menu_slot(&G.menu)]) {
@@ -5696,6 +6511,8 @@ void app_frame(float dt) {
   lights_draw_goal(&proj, &view, &c->race, G.rp.time, &G.rp);
   lights_draw_ten_line(&proj, &view, &c->race, G.rp.time, &G.rp);
   if (!movie && !getenv("WMMT_NO_SPARK")) spark_draw(&proj, &view, &G.rp), spark_draw_backfire(&proj, &view, &G.rp);
+  if (!movie) stagefx_draw_fireworks(&proj, &view, G.interp ? G.interp_alpha : 1.0f, &G.rp);
+  if (!movie) stagefx_draw_world(&proj, &view, &G.rp);
   if (!movie && G.vs_race) junction_draw(&proj, &view, &G.rp);
   render_blend_pass(0);
   SEG_END(SEG_LIGHTS);
@@ -5759,8 +6576,9 @@ void app_frame(float dt) {
   /* now and then, in a frame that is slow anyway (its render, or the frame before it, which
    * a GPU behind leaves at two vsyncs with little CPU), how long the GPU takes over its part
    * (glFinish waits for all of it): is the race short of CPU or of GPU? */
-  static int gpu_sampled = -1000;
-  if (G.perf && (now_ms() - t1 > 10.0 || dt > 1.5f / 60.0f) && G.race_frames - gpu_sampled >= 300) {
+  static int gpu_sampled = -1000, gpu_sample_on = -1;
+  if (gpu_sample_on < 0) gpu_sample_on = !getenv("MT3DX_GPU_SAMPLE") || atoi(getenv("MT3DX_GPU_SAMPLE")) != 0; /* (test: MT3DX_GPU_SAMPLE=0, none: its wait makes a second frame late) */
+  if (G.perf && gpu_sample_on && (now_ms() - t1 > 10.0 || dt > 1.5f / 60.0f) && G.race_frames - gpu_sampled >= 300) {
     gpu_sampled = G.race_frames;
     double g0 = now_ms();
     glFinish();
@@ -5770,7 +6588,10 @@ void app_frame(float dt) {
   }
   { /* test: MT3DX_INTERP_LOG=n logs n frames' timing and the drawn car's place, from the race's frame 120 (how evenly it moves) */
     static int lg = -1, lg_from = 120;
-    if (lg < 0) lg = getenv("MT3DX_INTERP_LOG") ? atoi(getenv("MT3DX_INTERP_LOG")) : 0, lg_from = getenv("MT3DX_INTERP_FROM") ? atoi(getenv("MT3DX_INTERP_FROM")) : 120;
+    if (lg < 0) {
+      lg = getenv("MT3DX_INTERP_LOG") ? atoi(getenv("MT3DX_INTERP_LOG")) : 0, lg_from = getenv("MT3DX_INTERP_FROM") ? atoi(getenv("MT3DX_INTERP_FROM")) : 120;
+      if (lg > 0) setvbuf(stderr, NULL, _IOFBF, 1 << 16); /* (an unbuffered stderr to a file took 20 ms a line on Windows: the logged race ran at 40 fps and was no test of a fast display) */
+    }
     if (lg > 0 && G.race_frames > lg_from && G.race_frames <= lg_from + lg) {
       float eye[3]; /* (the eye the drawn view matrix really has, and how far it is from the drawn car: it must not change between frames) */
       for (int j = 0; j < 3; ++j) eye[j] = -(c->cam_view[4 * j] * c->cam_view[12] + c->cam_view[4 * j + 1] * c->cam_view[13] + c->cam_view[4 * j + 2] * c->cam_view[14]);

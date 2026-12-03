@@ -252,12 +252,16 @@ left alone). Each of these is a line with the time in `wheel-diag.txt`, so a rep
 
 ## Window mode (the PC player)
 
-GAME OPTIONS > GRAPHICS > WINDOW MODE switches between a window and borderless fullscreen; F11 or Alt+Enter does the same at any time. The choice is
+GAME OPTIONS > DISPLAY > WINDOW MODE switches between a window and borderless fullscreen; F11 or Alt+Enter does the same at any time. The choice is
 the `window` line of the `option` file, so the next start opens the same way; `--fullscreen` on the command line starts fullscreen whatever
 was saved. The row is not shown on the Raspberry Pi (it always runs fullscreen) or in a CRT run.
+
+GAME OPTIONS > DISPLAY > ASPECT RATIO (issue 65): FREE (the default, as before: the picture fills the window, a wider one seeing more at the
+sides), 4:3 (the arcade's picture) or 16:9; the last two draw the game that shape in the middle of the window or screen, black bars round it
+(the `aspect` line of the `option` file: 0, 1, 2). Every desktop player has it (Windows, Linux, macOS, the Pi), not a CRT run or Android.
 
 **Gears list and other devices.** KEY BINDINGS > GEARS has SHIFT UP, SHIFT DOWN and GEAR 1 to GEAR 6 (an H shifter's positions, bound to any key, pad or wheel button). A gear press puts the lever in that gear at once; shift up and down step from where it is, so both can be bound together. Releasing an H position does nothing (no neutral). Only the manual gearbox uses them. Any game device that is not a game controller (a separate shifter, button box, pedals) is read as well as the wheel chosen for forces: the chosen wheel's inputs are WHEEL BTN n / WHEEL AXIS n, the others DEV2, DEV3, DEV4 (BTN 1-64, AXIS 1-12 each), numbered in the order of the device list.
 
 ## Headlight flash
 
-In a versus race the interrupt switch's second job: HEADLIGHT FLASH (RACE list, L and the pad's X by default) flashes your headlights three times (off and on, 0.2 s a blink); holding it does not repeat, the next three need another press. The other machines see it too. It does nothing outside a versus race.
+The interrupt switch's second job: HEADLIGHT FLASH (RACE list, L and the pad's X by default) flashes your headlights three times (off and on, 0.2 s a blink) in any race; holding it does not repeat, the next three need another press. In a versus race the other machines see it too.

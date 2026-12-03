@@ -13,16 +13,20 @@ typedef struct {
   int shift_up, shift_down; /* edge-triggered requests */
   int gear;       /* an H shifter's position pressed (1..6, 0 none): the lever goes there at once, before any shift up or down */
   int analog;     /* steer is the iPad's tilt (the gyro's), not the buttons' */
-  int flash;      /* the headlights are off for this step of their flashing (a versus race's interrupt switch): CMachine +0x3b5, which the other machines see in the packet */
+  int flash;      /* the headlights are off for this step of their flashing (the interrupt switch's second job, any race): CMachine +0x3b5, which the other machines see in the packet */
 } car_input;
 
 /* the traffic (yt::COtherGen): its four models, in the order of data/othercar's path tables */
 enum { CAR_TRAFFIC_NZE121, CAR_TRAFFIC_KZH100G, CAR_TRAFFIC_TRUCK, CAR_TRAFFIC_RC2, CAR_TRAFFIC_MODELS };
 #define CAR_TRAFFIC 12 /* at most on the road at once */
+#define CAR_TRAFFIC_SE 32 /* the traffic generators' sound slots read at most (each generator's) */
+#define CAR_ONCOMER 6 /* the oncoming lane's cars at most (yt::COnComerManager's ids 0..5; CSeq::GetInfoOnComerDisp takes 0..5) */
 #define CAR_RIVALS 3   /* SConfigPlay's rivals in one race */
 typedef struct {
   int model;      /* CAR_TRAFFIC_* */
   float body[16]; /* model matrix, like car_state.body */
+  int id;         /* (the oncoming lane's: COnComerManager's id, which a car keeps while it is shown; smooth motion blends by it) */
+  float lamp;     /* (the oncoming lane's: its headlights' size, clOnComerCarManager::update's; 0 none) */
 } car_traffic;
 
 /* A car scraping a wall (SInfoCarEffect, CMachine/CRivalCar::GetInfoCarEffect): how hard
@@ -52,6 +56,15 @@ typedef struct {
 typedef struct {
   int turbo, valb, backfire, gyap;
   float turbin_vol, turbin_hz, air_vol, air_hz, valb_vol, backfire_vol, backfire_hz, gyap_vol, gyap_hz;
+  int rev;       /* the rotary's rev tone is on (CInfoSEMc +0x1d: Mc_Req plays loop 5, race_se/rx7_rev1, while it is) */
+  float rev_vol; /* its level (+0x84) */
+  float brake_vol, brake_hz; /* the brakes' squeal (+0x88, +0x8c: SNDVolumeBrake / SNDFrequencyBrake, the loop of race_se/brake1) */
+  float slip_vol, slip_hz, wall_vol, wall_hz; /* the tyres' squeal (+0x90, +0x94) and the wall's scrape (+0x98, +0x9c) */
+  int loop_b, loop_c; /* Mc_Load's turbine and brake choice (0..10, -1 not known): read_se */
+  /* the hits (Mc_Req's one-shots, nsAudio's table at 0x9320b88): +0xc8 crash2 or crash3 (crash6 when +0xd4 is 1), +0xd8 crash5, +0xe4 crash4,
+   * +0xf0 crash1; each its volume and rate after its flag (+0xcc +0xd0, +0xdc +0xe0, +0xe8 +0xec, +0xf4 +0xf8) */
+  int hit[4], hit_kind;
+  float hit_vol[4], hit_hz[4];
 } car_se;
 
 /* The time attack as the arcade's consoles show it: CSeq::Get2DInfoRace and Get2DInfoMap,
@@ -185,9 +198,20 @@ typedef struct {
   int jct_block[2];   /* junction blocks to show (ids for car_jct_block_name, 0 = none) */
   int n_traffic;      /* the traffic cars on the road this frame */
   car_traffic traffic[CAR_TRAFFIC];
+  /* the traffic's engine sounds (yt::COtherSE, what yt::CSE::Ot_Req hands the audio each frame): each car COtherGen (and in a versus CLxOtherGen)
+   * has on the road, by its slot (key: CLxOtherGen's from 64) */
+  struct {
+    int key, type;      /* (type: its ECarType; 45 has the other2 voices) */
+    float pos[3];       /* where it is (display units) */
+    float vol, hz;      /* its level (x 0.73 as Ot_Req) and its frequency offset (as the loops': 22050 + hz) */
+  } tse[2 * CAR_TRAFFIC_SE];
+  int n_tse;
+  int n_oncomer;      /* the oncoming lane's cars this frame (yt::COnComerManager: the far side of a divided road) */
+  car_traffic oncomer[CAR_ONCOMER];
   /* the rivals (car_set_rivals), each: on the road near enough to draw, and its model matrix
    * like body (CSeq::GetInfoRivalCarDisp) */
   int rival_shown[CAR_RIVALS];
+  float rival_impact[CAR_RIVALS]; /* a versus' other car that lost speed all at once (m/s lost over a tenth of a second) this step: a crash, for the sound (sound.c) */
   float rival_body[CAR_RIVALS][16];
   /* the tyres (SInfoCarDisp, as nsCarDispManager::clCarDisp::update takes them), per corner
    * CAR_FL, CAR_FR, CAR_RL, CAR_RR: the posture relative to the body (GL column-major; its
@@ -321,11 +345,16 @@ typedef struct {
   void *ctx;
 } car_link_io;
 void car_set_versus(int pcb, const car_link_car *others, int n, int ramp, float km, unsigned seed, const car_link_io *io);
+/* GAME OPTIONS > TIME LIMIT: off holds the race's time left at 999 (it never runs out); a versus takes the host's. Set before car_start. */
+void car_set_timer_off(int off);
+int car_timer_off(void);
 void car_link_deliver(int pcb, const unsigned char *packet, int len);
 /* the app saw a contact with a rival: the measuring files the prediction's errors by the time after it */
 void car_link_contact(void);
 /* a machine left the race: its car goes off the road and out of the others' reach (the link keeps its slot) */
 void car_link_drop(int pcb);
+/* FREE DRIVE: move the race's goal to km ahead of the car (mid-race) */
+void car_goal_ahead(float km);
 /* the join ramp's name (C1_IN_KANDABASHI ...) */
 const char *car_link_ramp_name(int ramp);
 
@@ -335,6 +364,10 @@ const char *car_link_ramp_name(int ramp);
  * keeps the time: its limit, the checkpoints' extensions and the goal (car_state.race).
  * Returns 0 on success. */
 int car_start(car_state *c, int course, int manual, const car_spec *spec);
+/* a story select's next race keeps the gear the player was in at the end of this one (on 1), or forget it (0) */
+void car_carry_gear(int on);
+/* a paused versus race: the arcade's pilot drives the car at the speed it had (on 1) until it is given back (0) */
+void car_autopilot(int on);
 /* Switch between the automatic and manual gearbox on the move. */
 void car_set_manual(car_state *c, int manual);
 /* Put the car back on the road where it is, facing the course in the start's lane (the

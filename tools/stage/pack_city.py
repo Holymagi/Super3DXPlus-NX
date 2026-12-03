@@ -58,7 +58,7 @@ def main():
     pack = [sys.executable, os.path.join(HERE, "pack.py")]
     # the buildings' textures at the arcade's own size, as Tokyo's (pack_tokyo.sh)
     cmd = pack + [os.path.join(out, city + suffix + ".wpk"), "--textures", textures,
-                  "--max-tex-build", "1024"] + ground
+                  "--max-tex-build", "1024", "--blocks"] + ground  # (--blocks: the buildings by the arcade's blocks, as it culls them)
     if short:
         cmd += ["--short"] + short
     if long_:
@@ -75,7 +75,7 @@ def main():
     sky = files("SkyBoxModel")
     if sky:
         subprocess.check_call(pack + [os.path.join(out, "sky_" + city + suffix + ".wpk"),
-                                      "--textures", textures, "--chunk", "1000000", "--max-tex", "1024", "--dither"] + sky)
+                                      "--textures", textures, "--chunk", "1000000", "--max-tex", "1024", "--rgba8"] + sky)  # (8 bits a channel: 16 bits banded the gradients, their dither showed)
 
 
 if __name__ == "__main__":

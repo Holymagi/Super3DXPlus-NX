@@ -165,9 +165,12 @@ ANIMS = [
     ("menu_g_st_rival_orange2", None),
     ("menu_g_st_rival_red", None),
     ("menu_g_st_rival_red2", None),
-    # a story race's result (clRaceResultConsole): the advantage row (its first frame), the
-    # tuning points gauge's frame, gauge and title / message
-    ("menu_g_finish_tg_result", 1),
+    # a story race's result (clRaceResultConsole): the advantage row and, from its 20th frame, the TIME row (it was packed as its first frame alone, so the time never showed),
+    # the win streak ("2 WINS": the arcade's own animation, its digits in four colours by how many there are), the tuning points gauge's frame, gauge and title / message
+    ("menu_g_finish_tg_result", None),
+    ("menu_g_finish_tg_result_2", None),  # (the rows and the title 50 px higher, for a result that also has the tuning points gauge and the streak: _2 of menu_g_finish_win too)
+    ("menu_g_finish_win_2", None),
+    ("menu_g_finish_rensyou", None),
     ("menu_g_finish_point_waku", None),
     ("menu_g_finish_st_bar", None),
     ("menu_g_finish_st_moji", None),
@@ -432,6 +435,8 @@ EXTRA += STTUNE_SPRITES + J([0x16cb, 0x16d6, 0x1893, 0x1bc2, *range(2392, 2412)]
 # the result's tuning messages by tuner (src/sttune.h STTUNE_GET) and the advantage's digits (0x93d0260)
 FINISH_ST_SPRITES = J([7916, 7958, 7996, 7997, 7998, 7999, 8000, 8022, 8023, 8024, 8038, 8049, *range(1193, 1203)])
 EXTRA += FINISH_ST_SPRITES
+# the win streak's digits, menu_g_vs_rensyou_g_0..9, r_, s_ and w_ (the animation only holds the ones for its slots; src/menu.c draw_st_result swaps in the rest)
+EXTRA += J(range(3464, 3504))
 # dress-up (src/dressdb.h): the GET screen's level digits, kind titles and the aero sets'
 # names; the change screen's choices (Original shape, Aero set A..C, the gem cars' Aero set,
 # Refuse to change), its plate, its top bar message and tg_bg_1's black stripe (neon)
@@ -739,7 +744,7 @@ CARD_HAVE = [(J(0x1720), 169, 190, "SAVED CARS"), (J(0x13C5), 145, 172, "NEW CAR
              (J(0x1720), 169, 190, "SAVE IT"), (J(0x13C5), 145, 172, "DON'T SAVE")]
 CARD_GLYPH2, CARD_GLYPHS2 = 105020, "0123456789-,"
 CARD_GLYPH5, CARD_GLYPHS5 = 105040, "0123456789-"
-CARD_CAR_BASE, CARD_COLOR_BASE = 105100, 105200
+CARD_CAR_BASE, CARD_COLOR_BASE = 105100, 118000  # (the colour names were at 105200, and the Special Vehicles' (up to 105452) ran over the class rows at 105400: a tuned Corolla's Body color showed "B3 Class /Wangan Beginner")
 # The card's title row (clSeqCardDisp1::run 0x87de991: the class's string, "級", a full-width space, "/", the title)
 # for each class 0..46 (GetClassStr's table at 0x9332980), the title the port's one, as
 # CARD_CLASS_BASE + class.
@@ -910,6 +915,8 @@ def render_lines(elf, names, root, font, lines):
     """clSpriteFont::draw of a string with new lines: each line from the same left, one full
     width further down. The sprite is the widest line's advances (updateSize's width) plus a
     cell wide, so the drawer can take that width back off."""
+    if font == CUTIN_FONT:  # (the story's lines write a comma as "^": the arcade shows a comma there, a caret was drawn)
+        lines = [t.replace("^", ",") for t in lines]
     _, half, full, cell = struct.unpack_from("<4I", elf.d, elf.off(FONT_TABLE + 36 * font))
     adv = [sum(half if ord(c) <= 0x7F else full for c in t) for t in lines]
     out = Image.new("RGBA", (max(adv) + cell, full * (len(lines) - 1) + cell))

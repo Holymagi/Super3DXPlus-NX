@@ -49,6 +49,16 @@ void snd_mix(short *out, int frames);
 void snd_set_volume(float master, float car, float sfx);
 /* The engine and exhaust loops' level, and the turbine's, each as a factor of the arcade's (1.0), 0..2. */
 void snd_set_balance(float engine, float turbo);
+/* VOLUME > TRAFFIC: the traffic's engines against the arcade's level (1.0) */
+void snd_set_traffic(float level);
+void snd_set_tires(float level);
+/* VOLUME: a moment of one channel's sound, heard at its level as just set (issue 68) */
+enum { SND_PREVIEW_NONE, SND_PREVIEW_CAR, SND_PREVIEW_ENGINE, SND_PREVIEW_TURBO, SND_PREVIEW_TRAFFIC, SND_PREVIEW_TIRES };
+void snd_preview(int which);
+/* the levels of OPTION > VOLUME into the mixer now (app.c; each frame does it too) */
+void app_volume_now(void);
+/* the rotary engines' rev tone at the rev limit (the arcade's race_se/rx7_rev1): on (the arcade's) or off */
+void snd_set_rev_tone(int on);
 /* The car's sounds (engine, tyres, wall, crashes) off or on, ramped: the 10-in-a-row's transitions. */
 void snd_car_mute(int on);
 

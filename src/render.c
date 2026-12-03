@@ -9,27 +9,6 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-#ifdef __SWITCH__
-#include <switch/kernel/mutex.h>
-
-/* devkitA64's newlib has no pread(). Serialise lseek+read so concurrent
- * texture uploads cannot move the shared file offset out from under each
- * other. */
-static Mutex wmmt_pread_lock; /* statically zero-initialised */
-static ssize_t wmmt_pread(int fd, void *buf, size_t n, off_t off) {
-  mutexLock(&wmmt_pread_lock);
-  if (lseek(fd, off, SEEK_SET) == (off_t)-1) {
-    mutexUnlock(&wmmt_pread_lock);
-    return -1;
-  }
-  ssize_t r = read(fd, buf, n);
-  mutexUnlock(&wmmt_pread_lock);
-  return r;
-}
-#else
-#define wmmt_pread pread
-#endif
-
 #include "gl.h"
 #ifdef WMMT_EGL
 #include <EGL/egl.h>
@@ -49,7 +28,7 @@ static const char *VS =
   "}\n";
 #define FS_HEAD                                                                    \
   "precision mediump float;\n"                                                     \
-  "uniform sampler2D uTex; uniform lowp vec3 uFogColor; uniform lowp vec3 uGrade; uniform mediump float uLod;\n" \
+  "uniform sampler2D uTex; uniform lowp vec3 uFogColor; uniform lowp vec3 uGrade; uniform mediump float uLod; uniform lowp float uAlphaRef;\n" \
   "varying vec2 vUV; varying lowp vec4 vColor; varying lowp float vFog;\n"         \
   "#ifdef WET\n"                                                                   \
   "uniform sampler2D uFrame; uniform float uWet; uniform vec3 uHorizon;\n"         \
@@ -76,7 +55,11 @@ static const char *VS =
   "  gl_FragColor = vec4(mix(uFogColor, c.rgb * uGrade, vFog), c.a);\n"            \
   "}\n"
 static const char *FS = FS_HEAD FS_TAIL;
-static const char *FS_CUTOUT = FS_HEAD "  if (c.a < 0.5) discard;\n" FS_TAIL;
+/* (uAlphaRef: 0.5, or CORE_ALPHA for a blended batch's solid core, wpk_draw) */
+static const char *FS_CUTOUT = FS_HEAD "  if (c.a < uAlphaRef) discard;\n" FS_TAIL;
+/* a blended batch drawn after its solid core (wpk_draw): the texels under CORE_ALPHA only, so the core, in the depth already, is not laid
+ * again over what was blended in front of it since (a frosted wall over a hedge) */
+static const char *FS_FRINGE = FS_HEAD "  if (c.a >= uAlphaRef) discard;\n" FS_TAIL;
 
 /* The maps' gloss program (the stage IGBs' Cg, ARB text): base * colour plus the gloss map
  * times the cube at the eye's reflection about the normal, the sum fogged. */
@@ -444,9 +427,10 @@ static struct {
 /* the opaque and blended batches' program (no discard), the alpha-tested ones' */
 typedef struct {
   GLuint id;
-  GLint mvp, eye, fog, fog_color, tex, uv_off, grade, wet, horizon, lod; /* (wet, horizon: WET's; lod: the mip bias) */
+  GLint mvp, eye, fog, fog_color, tex, uv_off, grade, wet, horizon, lod, alpha_ref; /* (wet, horizon: WET's; lod: the mip bias; alpha_ref: the cutout's) */
 } scene_prog;
-static scene_prog progs[2], gloss_progs[2];
+static scene_prog progs[3], gloss_progs[2]; /* (progs: the opaque and blended, the cutout, a cored blended batch's fringe) */
+#define CORE_ALPHA 0.95f /* a blended batch's texels this opaque write depth (wpk_draw) */
 static GLuint white_tex;
 
 #ifdef WMMT_EGL
@@ -551,9 +535,11 @@ static int prog_init(scene_prog *p, const char *fs) {
   p->wet = glGetUniformLocation(p->id, "uWet");
   p->horizon = glGetUniformLocation(p->id, "uHorizon");
   p->lod = glGetUniformLocation(p->id, "uLod");
+  p->alpha_ref = glGetUniformLocation(p->id, "uAlphaRef");
   glUseProgram(p->id);
   glUniform1i(glGetUniformLocation(p->id, "uFrame"), FRAME_UNIT);
   if (p->wet >= 0) glUniform1f(p->wet, 0.0f);
+  if (p->alpha_ref >= 0) glUniform1f(p->alpha_ref, 0.5f);
   return 0;
 }
 
@@ -604,7 +590,9 @@ static int gloss_init(scene_prog *p, int cutout) {
 }
 
 int render_init(void) {
-  if (prog_init(&progs[0], FS) || prog_init(&progs[1], FS_CUTOUT)) return -1;
+  if (prog_init(&progs[0], FS) || prog_init(&progs[1], FS_CUTOUT) || prog_init(&progs[2], FS_FRINGE)) return -1;
+  glUseProgram(progs[2].id);
+  glUniform1f(progs[2].alpha_ref, CORE_ALPHA);
   if (gloss_init(&gloss_progs[0], 0) || gloss_init(&gloss_progs[1], 1)) return -1;
   for (int k = 0; k < 3; ++k) {
     char vs[2048], fs[4096];
@@ -652,7 +640,7 @@ static int is_pot(int v) { return v > 0 && (v & (v - 1)) == 0; }
 static int read_at(int fd, void *dst, size_t n, off_t off) {
   char *d = dst;
   while (n) {
-    ssize_t r = wmmt_pread(fd, d, n, off);
+    ssize_t r = pread(fd, d, n, off);
     if (r <= 0) return -1;
     d += r;
     n -= (size_t)r;
@@ -1490,8 +1478,8 @@ void wpk_paint(wpk_scene *s, int k) {
 void render_begin(const render_params *p) {
   static const float none[3] = { 1.0f, 1.0f, 1.0f };
   const float *grade = p->grade[0] > 0.0f ? p->grade : none;
-  for (int i = 3; i >= 0; --i) { /* the programs' fog; the opaque one's left in use */
-    const scene_prog *pr = i < 2 ? &progs[i] : &gloss_progs[i - 2];
+  for (int i = 4; i >= 0; --i) { /* the programs' fog; the opaque one's left in use */
+    const scene_prog *pr = i < 2 ? &progs[i] : i < 4 ? &gloss_progs[i - 2] : &progs[2];
     glUseProgram(pr->id);
     glUniform3fv(pr->fog_color, 1, p->fog_color);
     glUniform3fv(pr->grade, 1, grade);
@@ -1517,7 +1505,7 @@ void render_begin(const render_params *p) {
  * SIGGRAPH 2014) added in the composite, which rolls the highlights off (FS_BLUR's HQ). The
  * ES3 entry points are looked up: gl.h is the ES2 header. ---- */
 #define HQ_LEVELS 4
-#define HQ_LEVELS_N 8 /* render_hq_level's */
+#define HQ_LEVELS_N 10 /* render_hq_level's */
 typedef void (*hq_blit_fn)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLbitfield, GLenum);
 typedef void (*hq_rbms_fn)(GLenum, GLsizei, GLenum, GLsizei, GLsizei);
 typedef void (*hq_inval_fn)(GLenum, GLsizei, const GLenum *);
@@ -1537,6 +1525,7 @@ static struct {
   /* render_hq_level's: what has been given up for the frame rate, and as asked: the share
    * of the screen's size the 3D is drawn at, the samples and the bloom */
   int level, samples0;
+  float user_scale; /* the RESOLUTION SCALE option's share, on top of the level's */
   float scale, bloom0;
   int opt_bloom, opt_ao, opt_paint, opt_wet; /* render_hq_options' (the settings' switches) */
   hq_tex_ms_fn tex_ms;
@@ -1873,8 +1862,10 @@ int render_hq(int samples, float bloom) {
   GLint most = 0;
   glGetIntegerv(GL_MAX_SAMPLES_, &most);
   hq.samples = hq.samples0 = samples < most ? samples : most;
+  if (samples == 1) hq.samples = hq.samples0 = 0; /* (1: the ANTI-ALIASING OFF's: no multisampling, the rest of the chain as it is) */
   hq.bloom = hq.bloom0 = bloom;
   hq.scale = 1.0f;
+  hq.user_scale = 1.0f;
   hq.level = 0;
   hq.opt_bloom = hq.opt_ao = hq.opt_paint = hq.opt_wet = 1;
   const char *attribs[] = { "aPos" };
@@ -1910,13 +1901,14 @@ int render_hq(int samples, float bloom) {
   sharp_texel[1] = glGetUniformLocation(blur_progs[5], "uTexel");
   sharp_amount[1] = glGetUniformLocation(blur_progs[5], "uSharp");
   /* the maps' programs again, with WET for the roads */
-  for (int k = 0; k < 2; ++k) {
-    static char fs[2][4096];
-    snprintf(fs[k], sizeof fs[k], "#define WET 1\n%s", k ? FS_CUTOUT : FS);
+  for (int k = 0; k < 3; ++k) {
+    static char fs[3][4096];
+    snprintf(fs[k], sizeof fs[k], "#define WET 1\n%s", k == 2 ? FS_FRINGE : k ? FS_CUTOUT : FS);
     scene_prog np;
     if (prog_init(&np, fs[k]) == 0) {
       glDeleteProgram(progs[k].id);
       progs[k] = np;
+      if (k == 2) glUseProgram(np.id), glUniform1f(np.alpha_ref, CORE_ALPHA);
     }
   }
   /* car.cg again, with the frame's reflection */
@@ -1964,6 +1956,7 @@ void render_ssao(float k) {
 static const struct { float scale; int samples, bloom, ao, env; } HQ_LEVEL[HQ_LEVELS_N] = {
   { 1.0f, 0, 1, 1, 1 },   { 1.0f, 0, 1, 0, 1 },   { 0.9f, 0, 1, 0, 1 },   { 0.84f, 0, 1, 0, 1 },
   { 0.84f, 2, 1, 0, 1 },  { 0.75f, 2, 1, 0, 1 },  { 0.75f, 2, 0, 0, 1 },  { 0.75f, 2, 0, 0, 0 },
+  { 0.66f, 2, 0, 0, 0 },  { 0.58f, 2, 0, 0, 0 }, /* (a weak GPU's last resorts: a Mali-G52 sat at 38 fps on level 7) */
 };
 
 int render_hq_level(int level) {
@@ -1971,13 +1964,22 @@ int render_hq_level(int level) {
   level = level < 0 ? 0 : level >= HQ_LEVELS_N ? HQ_LEVELS_N - 1 : level;
   hq.level = level;
   int samples = HQ_LEVEL[level].samples && HQ_LEVEL[level].samples < hq.samples0 ? HQ_LEVEL[level].samples : hq.samples0;
-  if (samples != hq.samples || HQ_LEVEL[level].scale != hq.scale) {
+  float scale = HQ_LEVEL[level].scale * hq.user_scale;
+  if (samples != hq.samples || scale != hq.scale) {
     hq.samples = samples;
-    hq.scale = HQ_LEVEL[level].scale;
+    hq.scale = scale;
     blur.w = blur.h = 0; /* the targets again, at the new size */
   }
   hq.bloom = HQ_LEVEL[level].bloom && hq.opt_bloom ? hq.bloom0 : 0.0f;
   return level;
+}
+
+/* the RESOLUTION SCALE option: the share of the screen's size the 3D is drawn at (0.4 to 1), under the frame rate's own steps */
+void render_hq_scale(float scale) {
+  scale = scale < 0.4f ? 0.4f : scale > 1.0f ? 1.0f : scale;
+  if (!hq.on || scale == hq.user_scale) return;
+  hq.user_scale = scale;
+  render_hq_level(hq.level);
 }
 
 void render_hq_options(int bloom, int ao, int paint, int wet) {
@@ -2153,7 +2155,7 @@ void render_blur_size(int *w, int *h) {
 }
 
 void render_blur_end(void) {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(WMMT_MACOS)
   const GLenum discard[] = { GL_DEPTH_ATTACHMENT, GL_STENCIL_ATTACHMENT };
   glDiscardFramebufferEXT(GL_FRAMEBUFFER, 2, discard);
 #endif
@@ -2243,6 +2245,7 @@ void render_blend_pass(int on) {
 }
 
 static int sprites_nodepth; /* set around a call by render_sprites_ontop */
+static int sprites_fog;     /* set around a call by render_sprites_over_fogged */
 static void sprites(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p, GLenum src,
                     GLenum dst) {
   static uint16_t idx[6 * RENDER_MAX_SPRITES];
@@ -2258,7 +2261,8 @@ static void sprites(const mat4 *proj, const render_vertex *v, int n_quads, uint3
   glUseProgram(pr->id);
   glUniformMatrix4fv(pr->mvp, 1, GL_FALSE, proj->m);
   glUniform3f(pr->eye, 0, 0, 0);
-  glUniform2f(pr->fog, 1e9f, 1e8f);
+  if (sprites_fog) glUniform3fv(pr->fog_color, 1, p->fog_color), glUniform2f(pr->fog, p->fog_far, p->fog_near); /* (the eye at 0: view space) */
+  else glUniform2f(pr->fog, 1e9f, 1e8f);
   glUniform2f(pr->uv_off, 0, 0);
   glUniform3f(pr->grade, 1.0f, 1.0f, 1.0f); /* (the lamps, sparks and mirror as they are) */
   glDisable(GL_CULL_FACE);
@@ -2280,12 +2284,20 @@ static void sprites(const mat4 *proj, const render_vertex *v, int n_quads, uint3
   p->draws++;
 }
 
+uint32_t render_white_tex(void) { return white_tex; }
+
 void render_sprites(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p) {
   sprites(proj, v, n_quads, tex, p, GL_SRC_ALPHA, GL_ONE);
 }
 
 void render_sprites_over(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p) {
   sprites(proj, v, n_quads, tex, p, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+
+void render_sprites_over_fogged(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p) {
+  sprites_fog = 1;
+  sprites(proj, v, n_quads, tex, p, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  sprites_fog = 0;
 }
 
 void render_sprites_by_colour(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p) {
@@ -2496,10 +2508,22 @@ void wpk_draw(const wpk_scene *s, const mat4 *view_proj, const mat4 *model, cons
   float uv_u = p->uv_shift[0], uv_v = p->uv_shift[1];
   const float *cur_mvp = mvp.m, *cur_eye = eye_local;
   uint32_t gloss_tex = 0, gloss_cube = 0;
+  static int core_on = -1; /* (test: MT3DX_NOCORE=1 the blended batches without their solid core pass) */
+  if (core_on < 0) core_on = getenv("MT3DX_NOCORE") == NULL;
+  int core_set = 0, fringe_set = 0;
   for (uint32_t c = 0; c < s->n_chunk; ++c) {
     const wpk_chunk *ch = &s->chunks[c];
     float range;
-    int wheel = ch->group >= WPK_WHEEL && ch->group < WPK_WHEEL + 4 ? (int)(ch->group - WPK_WHEEL) : -1;
+    /* a named object of a pack drawn with its objects' list (pack.py --objects: WPK_GROUPS + k): first, as its number can reach the cars' groups
+     * (WPK_WHEEL 0x100 and on) once a pack has 253 objects or more (the course selects' miniatures with the story's cards): taken for wheels and lamps,
+     * they were drawn on every map whatever its card */
+    int wheel = -1;
+    if (p->object_visible && ch->group >= WPK_GROUPS && (int)(ch->group - WPK_GROUPS) < p->n_objects) {
+      if (!p->object_visible[ch->group - WPK_GROUPS]) continue;
+      range = p->range[WPK_SHORT];
+      goto ranged;
+    }
+    wheel = ch->group >= WPK_WHEEL && ch->group < WPK_WHEEL + 4 ? (int)(ch->group - WPK_WHEEL) : -1;
     if (ch->group >= WPK_CTIRE && ch->group < WPK_CTIRE + 4) {
       if (!p->wheel_custom) continue;
       wheel = (int)(ch->group - WPK_CTIRE);
@@ -2550,8 +2574,11 @@ void wpk_draw(const wpk_scene *s, const mat4 *view_proj, const mat4 *model, cons
       if (!p->object_visible || obj >= p->n_objects || !p->object_visible[obj]) continue;
       range = p->range[WPK_SHORT];
     }
-    if (box_distance(ch->lo, ch->hi, eye_local) > range) continue;
-    if (box_outside(&mvp, ch->lo, ch->hi)) continue;
+  ranged:;
+    static int nocull = -1; /* (test: MT3DX_NOCULL=1 every chunk drawn, whatever its distance and the view) */
+    if (nocull < 0) nocull = getenv("MT3DX_NOCULL") != NULL;
+    if (!nocull && box_distance(ch->lo, ch->hi, eye_local) > range) continue;
+    if (!nocull && box_outside(&mvp, ch->lo, ch->hi)) continue;
     if ((wheel >= 0 && (p->wheels || p->wheel_drop != 0.0f || p->body_y != 0.0f)) || turned) {
       /* clCarDisp::update: the tyre node at (TireLocation x, the posture's y, z) turned by the
        * posture, its spin node about x by the turn; the corner's centre stands for the hub */
@@ -2603,7 +2630,13 @@ void wpk_draw(const wpk_scene *s, const mat4 *view_proj, const mat4 *model, cons
       wpk_batch *b = &s->batches[i];
       int blend = b->flags & WPK_BLEND_MASK;
       int kind = blend ? WPK_BLEND : b->cutout && !s->solid ? WPK_CUTOUT : WPK_OPAQUE;
-      if (kind != pass) continue;
+      /* a blended (not added) map batch with a texture's alpha: its solid core (CORE_ALPHA and over) drawn as a cutout too, writing depth, before
+       * the blend pass draws it whole. The blended batches are merged by texture and drawn unsorted, so without it the order decided which of
+       * two overlapping ones showed: bushes over the fences in front of them, power towers through the tree walls, a frosted sound wall
+       * tinting one tree and not the next (the arcade's IGBs keep depth writes on for them: igBlendStateAttr alone) */
+      const int cored = blend == 1 && !s->lit && !s->solid && b->cutout && core_on;
+      const int core = pass == WPK_CUTOUT && cored, fringe = pass == WPK_BLEND && cored;
+      if (kind != pass && !core) continue;
       if (s->lit) {
         const lit_prog *lp = lit_use(&ld, 2 * b->prog + (kind == WPK_CUTOUT), p);
         glass_lp = lp;
@@ -2629,10 +2662,15 @@ void wpk_draw(const wpk_scene *s, const mat4 *view_proj, const mat4 *model, cons
         }
       }
       if (!s->lit) {
-        const scene_prog *want = b->gloss != 0xFFFF && !p->no_gloss ? gp : pr;
+        const scene_prog *want = fringe ? &progs[2] : b->gloss != 0xFFFF && !p->no_gloss && !core ? gp : pr;
         if (want != cur) {
           glUseProgram(want->id);
           cur = want;
+          if (want == &progs[2] && !fringe_set) {
+            glUniformMatrix4fv(want->mvp, 1, GL_FALSE, cur_mvp);
+            glUniform3fv(want->eye, 1, cur_eye);
+            fringe_set = 1;
+          }
           if (want == gp && !gloss_set) {
             glUniformMatrix4fv(gp->mvp, 1, GL_FALSE, cur_mvp);
             glUniform3fv(gp->eye, 1, cur_eye);
@@ -2679,6 +2717,7 @@ void wpk_draw(const wpk_scene *s, const mat4 *view_proj, const mat4 *model, cons
       }
       glBindTexture(GL_TEXTURE_2D, b->tex == 0xFFFF ? white_tex : s->textures[b->tex]);
       bind_batch(s, b, &bound);
+      if (core != core_set) glUniform1f(pr->alpha_ref, (core_set = core) ? CORE_ALPHA : 0.5f);
       /* a car's glass (blended, no depth write, one batch for all its windows): the far windows' faces first, then the near's, so one seen
        * through another layers right (the faces turned away from the eye, then those turned to it) */
       int glass2 = s->lit && b->prog == WPK_LIT_CAR_BLEND && glass_lp && glass_lp->side >= 0;
@@ -2698,6 +2737,7 @@ void wpk_draw(const wpk_scene *s, const mat4 *view_proj, const mat4 *model, cons
   /* back to no vertex array object: the other drawing binds its own buffers and arrays */
   if (bound) glBindVertexArrayOES(0);
   if (cur != pr) glUseProgram(pr->id);
+  if (core_set) glUniform1f(pr->alpha_ref, 0.5f);
   if (wet_set != 0.0f) glUniform1f(pr->wet, 0.0f);
   if (gloss_cube) {
     glActiveTexture(GL_TEXTURE2);
@@ -2830,7 +2870,7 @@ int render_backmirror_begin(int w, int h, const float clear[3]) {
 }
 
 void render_backmirror_end(void) {
-#ifdef __APPLE__
+#if defined(__APPLE__) && !defined(WMMT_MACOS)
   const GLenum discard[] = { GL_DEPTH_ATTACHMENT };
   glDiscardFramebufferEXT(GL_FRAMEBUFFER, 1, discard);
 #endif

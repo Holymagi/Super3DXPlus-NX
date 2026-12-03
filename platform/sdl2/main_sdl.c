@@ -7,7 +7,7 @@
  * Milestone 1 (this file): picture, sound effects, the mouse as the touch screen (left button = a finger) and the keyboard.
  * Race: arrows steer, accelerate and brake; Z/X shift down/up; C camera; R reset; T transmission; P pause.
  * Enter is the start button; the menus speak touch and keep to the mouse. Esc quits.
- * The music is sound/bgm/<name>.ogg (platform/sdl2/bgm.c); the attract loop's movies are data/*.wmv (platform/sdl2/movie.c).
+ * The music is sound/bgm/<name>.ogg (platform/sdl2/bgm.c); the attract loop's movies are data/<name>.wmv (platform/sdl2/movie.c).
  * Not yet: keyboard or pad navigation of the menus (they are touch screens
  * underneath: see docs/ARCHITECTURE.md).
  *
@@ -61,15 +61,38 @@ static struct {
   volatile int fs_want, fs_now; /* the window mode the app wants (0 windowed, 1 fullscreen) and the one the window is in: the event thread switches it */
   int fs_cli;                    /* --fullscreen on the command line */
   volatile int resized; /* the window changed size: the game thread tells the app (app_resize) between frames */
+  volatile int aspect;  /* ASPECT RATIO (app_aspect, menu.h MENU_ASPECT_*): 0 FREE, 1 4:3, 2 16:9 (the game thread takes it from the app) */
   char data_dir[1024], save_dir[1024];
   const char *bgm;
   int fail;
   volatile int game_done;
 } P;
 
+/* Vulkan's crash check (issue 80). Some NVIDIA drivers (621.01, 621.24, on PCs with two GPUs) crash inside nvoglv64.dll while ANGLE over Vulkan makes
+ * the window or rebuilds it for fullscreen: the game is gone before it can fall back. Each of those moments on Vulkan first writes save/vulkan-check.txt
+ * (what it was doing), and 3 s of frames after it remove it. Found at the next start, the last one died there: this start is ANGLE over Direct3D 11,
+ * as 1.0.0 was, and the GRAPHICS API is set to D3D11 (DEBUG OPTIONS: VULKAN tries it again). */
+static int vk_on;                   /* this start is on ANGLE over Vulkan (angle_backend) */
+static int vk_fell_back;            /* the last start on Vulkan died: this one is on Direct3D 11, the option is set so after app_init */
+static volatile int vk_guard_frames; /* frames left until vulkan-check.txt goes */
+static char vk_guard_path[1100];
+static void vk_guard(const char *what) {
+  if (!vk_on || !vk_guard_path[0]) return;
+  FILE *f = fopen(vk_guard_path, "w");
+  if (f) fprintf(f, "%s\n", what), fclose(f);
+  vk_guard_frames = 180;
+}
+static void vk_guard_clear(void) {
+  if (vk_guard_path[0]) remove(vk_guard_path);
+  vk_guard_frames = 0;
+}
+static void vk_guard_frame(void) {
+  if (vk_guard_frames > 0 && --vk_guard_frames == 0) vk_guard_clear();
+}
+
 static void pad_rumble_frame(void);
 
-#ifdef WMMT_WIN
+#if defined(WMMT_WIN) || defined(WMMT_MACOS)
 int gl_load(void); /* build.py's generated lookup of the GL functions */
 #endif
 #ifdef WMMT_WIN
@@ -324,6 +347,8 @@ static void script_check(double t) {
   }
 }
 static void fit_window(int ww, int wh, int *fw, int *fh);
+static int boxed(void);
+static void fit_offset(int ww, int wh, int fw, int fh, int *ox, int *oy);
 
 /* ---- the game thread ---- */
 
@@ -522,8 +547,8 @@ static void lv_ensure(int w, int h) {
   LV.w = w, LV.h = h;
 }
 
-/* the frame in the texture onto the window's bottom left w x h (the game's GL state is put back after) */
-static void lv_present(int level, int w, int h, int win_w, int win_h) {
+/* the frame in the texture onto the window's w x h at (ox, oy) from its lower left, black round it (the game's GL state is put back after) */
+static void lv_present(int level, int w, int h, int win_w, int win_h, int ox, int oy) {
   GLint prog, abuf, vao, tex, vp[4], act;
   GLboolean blend, depth, stencil, cull, scissor, dither;
   glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
@@ -541,7 +566,7 @@ static void lv_present(int level, int w, int h, int win_w, int win_h) {
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glClearColor(0, 0, 0, 1);
   glClear(GL_COLOR_BUFFER_BIT);
-  glViewport(0, 0, w, h);
+  glViewport(ox, oy, w, h);
   float b = (float)level * 0.0125f, white = 1.0f - 1.25f * b;
   glBindVertexArrayOES(0);
   glUseProgram(LV.prog);
@@ -606,16 +631,23 @@ static int game(void *arg) {
       fprintf(stderr, "display %d Hz\n", mode.refresh_rate);
     }
   }
+  /* test: MT3DX_FAKE_HZ=<n> runs as on an n Hz display without one (swap interval 0, paced in software to n frames a second), to try smooth motion on this machine's 60 Hz screen */
+  static int fake_hz;
+  if (getenv("MT3DX_FAKE_HZ") && atoi(getenv("MT3DX_FAKE_HZ")) > 0) {
+    fake_hz = atoi(getenv("MT3DX_FAKE_HZ")), refresh_hz = fake_hz, interval = 1;
+    fprintf(stderr, "fake display: %d Hz, no vsync\n", fake_hz);
+  }
   app_display_hz((float)refresh_hz);
   /* ANGLE's swap interval 2 on a 120 Hz screen gave a game at 37 fps with 40 ms frames in it (the driver's own: an even 60): its races are smooth-motion races then, one frame a refresh,
    * whatever the SMOOTH MOTION option says; the menus too at an interval of 1 */
   int fast_menus = 0;
+  const int interval_orig = interval; /* (what a race with SMOOTH MOTION off asks for even on ANGLE: the option is the player's) */
   if ((P.angle || P.via_egl) && interval > 1) {
     interval = 1, fast_menus = 1;
     app_force_smooth(1);
-    fprintf(stderr, "ANGLE on a %d Hz screen: a frame every refresh, in the menus too, and smooth motion in the races whatever the option says\n", (int)refresh_hz);
+    fprintf(stderr, "ANGLE on a %d Hz screen: a frame every refresh, in the menus too, and smooth motion in the races (with SMOOTH MOTION off a race is the 60 Hz game at a swap interval of 2, as on any screen)\n", (int)refresh_hz);
   }
-  int sw = SDL_GL_SetSwapInterval(interval);
+  int sw = SDL_GL_SetSwapInterval(fake_hz ? 0 : interval);
   if (sw != 0 && interval != 1) interval = 1, sw = SDL_GL_SetSwapInterval(1);
   fprintf(stderr, "swap interval: asked %d, set %s, now %d\n", interval, sw == 0 ? "ok" : SDL_GetError(), SDL_GL_GetSwapInterval());
   app_save_dir(P.save_dir);
@@ -632,8 +664,8 @@ static int game(void *arg) {
    * Pi's GPU have no use for them (and a software renderer cannot pay for them): off there, unless MT3DX_HQ=1; MT3DX_HQ=0
    * turns them off on a PC too. */
   int hq = 1;
-#if defined(__aarch64__) || defined(__arm__)
-  hq = 0;
+#if (defined(__aarch64__) || defined(__arm__)) && !defined(WMMT_MACOS)
+  hq = 0; /* (the Pi's GPU: Apple silicon runs the desktop effects) */
 #endif
   if (CRT.on) hq = 0;
   if (getenv("MT3DX_HQ")) hq = atoi(getenv("MT3DX_HQ")) != 0;
@@ -654,7 +686,17 @@ static int game(void *arg) {
     return 0;
   }
   if (P.fs_cli) app_set_fullscreen(1); /* (the command line over the saved mode) */
-#if !defined(__aarch64__) && !defined(__arm__)
+#if defined(_WIN32) && !defined(WMMT_NO_AUTO_ANGLE)
+  if (vk_fell_back) app_pc_api_set(MENU_PC_API_D3D11); /* (Vulkan crashed the last start: D3D11 kept, and shown in DEBUG OPTIONS) */
+#endif
+  if (!CRT.on) app_aspect_row(1); /* (the display options' ASPECT RATIO: every desktop player, the Pi's fullscreen too; a CRT run is its own 4:3) */
+#ifdef WMMT_MACOS
+  app_loader_row(1); /* (BACKGROUND LOADING: the Mac is arm64 too, outside the block below) */
+#endif
+#if defined(_WIN32) && !defined(WMMT_NO_AUTO_ANGLE)
+  app_pc_row(1); /* (the debug options' GRAPHICS API, FRAME PACING and FRAME TIMING LOG) */
+#endif
+#if (!defined(__aarch64__) && !defined(__arm__)) || defined(WMMT_MACOS)
   if (!CRT.on) app_window_row(1); /* the game options get a WINDOW MODE row (the Pi's kiosk has no windows) */
 #ifdef _WIN32
   app_firewall_row(1); /* (the versus lobby's ALLOW THROUGH FIREWALL) */
@@ -679,6 +721,10 @@ static int game(void *arg) {
     if (start_at > 0 && now_s() > start_at) {
       start_at = now_s() + 1.0;
       app_press_start();
+    }
+    {
+      const int asp = CRT.on ? 0 : app_aspect();
+      if (asp != P.aspect) P.aspect = asp, P.resized = 1, fprintf(stderr, "aspect ratio: %s\n", asp == 1 ? "4:3" : asp == 2 ? "16:9" : "FREE");
     }
     if (P.resized) { /* the window changed: the app's framebuffer and its wide-screen layout follow */
       P.resized = 0;
@@ -709,8 +755,9 @@ static int game(void *arg) {
     last = now;
     int level = CRT.on ? 0 : app_black_level();
     if (getenv("MT3DX_BLACK")) level = atoi(getenv("MT3DX_BLACK")); /* test: this black level */
-    if (level > 0) lv_ensure(fb_w, fb_h);
-    glBindFramebuffer(GL_FRAMEBUFFER, CRT.on ? CRT.fbo : level > 0 ? LV.fbo : 0);
+    const int off = level > 0 || (boxed() && !CRT.on); /* (the frame drawn off the window first: the black level's pass, or the aspect ratio's place in the middle) */
+    if (off) lv_ensure(fb_w, fb_h);
+    glBindFramebuffer(GL_FRAMEBUFFER, CRT.on ? CRT.fbo : off ? LV.fbo : 0);
     if (getenv("MT3DX_TAP")) tap_check(now - run0);
     if (getenv("MT3DX_SCRIPT")) script_check(now - run0);
     if (getenv("MT3DX_AUTODRIVE") && app_racing()) { /* tests: the accelerator held in a race, the brake from MT3DX_BRAKE_AT s of the run on */
@@ -773,46 +820,89 @@ static int game(void *arg) {
       if (strcmp(now, last)) fprintf(stderr, "bgm playing: %s\n", now), snprintf(last, sizeof last, "%s", now);
     }
     bgm_level(app_bgm_level());
-    if (movie_active()) movie_draw(CRT.on || level > 0 ? fb_w : P.win_w, CRT.on || level > 0 ? fb_h : P.win_h); /* (over the frame, in the texture the CRT pass takes) */
-    if (level > 0 && !CRT.on) lv_present(level, fb_w, fb_h, P.win_w, P.win_h); /* (before the shot: it sees what the window gets) */
+    if (movie_active()) movie_draw(CRT.on || off ? fb_w : P.win_w, CRT.on || off ? fb_h : P.win_h); /* (over the frame, in the texture the CRT pass takes) */
+    if (off && !CRT.on) { /* (before the shot: it sees what the window gets) */
+      int ox, oy;
+      fit_offset(P.win_w, P.win_h, fb_w, fb_h, &ox, &oy);
+      lv_present(level, fb_w, fb_h, P.win_w, P.win_h, ox, oy);
+    }
     if (getenv("MT3DX_SHOT")) shot_check(now_s() - run0); /* (the movie too; in the CRT mode the game's own 640x480) */
     if (CRT.on) crt_present(P.win_w, P.win_h);
     int smooth = app_smooth(); /* (a race drawn with smooth motion: a frame every refresh of the display, not 60 a second) */
-    if (smooth != smooth_now) {
-      smooth_now = smooth;
-      SDL_GL_SetSwapInterval(smooth ? 1 : interval);
-      fprintf(stderr, "smooth motion %s: swap interval %d\n", smooth ? "on" : "off", smooth ? 1 : interval);
+    static int slow_now = -1;
+    const int slow = fast_menus && !smooth && app_unsmooth_race(); /* (a race of the 60 Hz game on ANGLE at 120 Hz: the interval the screen needs for it, 37 fps and all, as the option asks) */
+    /* FRAME PACING (the Windows player's DEBUG OPTIONS; MENU_PC_PACE_AUTO elsewhere): applied at once. VRR CAP runs with no vsync, held a few frames a
+     * second under the refresh (116 at 120 Hz), where a G-Sync / FreeSync screen refreshes with each frame */
+    const int pace = app_pc_pace();
+    static int pace_now = -1;
+    const double cap_hz = (double)(int)(refresh_hz * 0.97);
+    if (smooth != smooth_now || slow != slow_now || pace != pace_now) {
+      smooth_now = smooth, slow_now = slow, pace_now = pace;
+      const int want = smooth ? 1 : slow ? interval_orig : interval, no_vsync = fake_hz || pace == MENU_PC_PACE_VRR_CAP;
+      SDL_GL_SetSwapInterval(no_vsync ? 0 : want);
+      fprintf(stderr, "smooth motion %s: swap interval %d (frame pacing %s)\n", smooth ? "on" : "off", no_vsync ? 0 : want,
+              pace == MENU_PC_PACE_HOLD ? "HOLD" : pace == MENU_PC_PACE_GPU_WAIT ? "GPU WAIT" : pace == MENU_PC_PACE_VRR_CAP ? "VRR CAP" : "AUTO");
     }
+    const double step = pace == MENU_PC_PACE_VRR_CAP ? (smooth || (fast_menus && !slow) ? 1.0 / cap_hz : 1.0 / 60.0) : smooth || (fast_menus && !slow) ? 1.0 / refresh_hz : 1.0 / 60.0;
     double p0 = now_s();
     SDL_GL_SwapWindow(P.win);
+    vk_guard_frame();
     {
       static int finish = -1;
       if (finish < 0) finish = getenv("MT3DX_FINISH") ? atoi(getenv("MT3DX_FINISH")) : 0;
-      if (smooth && finish) glFinish(); /* test: wait for the swap to be done, so no frames queue up behind it */
+      if ((smooth && finish) || pace == MENU_PC_PACE_GPU_WAIT) glFinish(); /* (GPU WAIT, and the test: wait for the swap to be done, so no frames queue up behind it) */
     }
     const double t_swap1 = now_s();
     app_frame_done((t_swap1 - p0) * 1000.0);
     /* The swap interval is only a request: Mesa on WSLg ignores it and the game ran at several hundred frames a
      * second, flooding the display path. The game's clock is 60 Hz, so hold it there if the swap did not. */
     {
-      static double due;
+      static double due, swap_avg;
       double t = now_s();
-      if (due == 0 || t - due > 0.1) due = t;
-      due += smooth || fast_menus ? 1.0 / refresh_hz : 1.0 / 60.0;
-      if (due > t + 0.002) SDL_Delay((Uint32)((due - t - 0.002) * 1000.0)); /* (a sleep is as coarse as the timer: the last 2 ms spin) */
-      while (now_s() < due) {}
+      /* Only when the swap does not wait itself (AUTO and GPU WAIT; HOLD and VRR CAP hold always). A swap that waits for the screen paces the game at the
+       * screen's own rate, and a hold at the rate the system reports fought it: a 120 Hz screen a hair faster than 120.000 drifted against the hold, and
+       * while the hold's deadline sat near a refresh frames missed it, a frame in 12 shown for two refreshes, for seconds at a time. */
+      swap_avg += ((t_swap1 - p0) - swap_avg) * 0.05;
+      if (swap_avg > step * 0.25 && pace != MENU_PC_PACE_HOLD && pace != MENU_PC_PACE_VRR_CAP) {
+        due = 0;
+      } else {
+        /* (far behind: from now on, with no wait now. A display a little under 60 Hz, the Pi's 59.92 Hz composite, falls 0.1 s behind every 79 s, and
+         * starting again a whole step ahead slept through the next flip, a frame shown twice) */
+        if (due == 0 || t - due > 0.1) due = t - step;
+        due += step;
+        if (due > t + 0.002) SDL_Delay((Uint32)((due - t - 0.002) * 1000.0)); /* (a sleep is as coarse as the timer: the last 2 ms spin) */
+        while (now_s() < due) {}
+      }
     }
-    { /* test: MT3DX_HITCH=<ms> logs a frame that took longer, and where the time went (the work before the app's frame, the frame, the swap, the hold) */
-      static double limit = -1;
-      if (limit < 0) limit = getenv("MT3DX_HITCH") ? atof(getenv("MT3DX_HITCH")) * 1e-3 : 0;
+    { /* the FRAME TIMING LOG (DEBUG OPTIONS: a frame over one and a half of its steps; MT3DX_HITCH=<ms> for another limit): a frame that took longer, and
+       * where the time went (the work before the app's frame, the frame, the swap, the hold), and a summary every 600 frames */
+      static double limit_env = -1;
+      static int log_was;
+      if (limit_env < 0) limit_env = getenv("MT3DX_HITCH") ? atof(getenv("MT3DX_HITCH")) * 1e-3 : 0;
+      const int log_on = limit_env > 0 || app_pc_log();
+      if (log_on != log_was) fprintf(stderr, "frame timing log %s\n", log_on ? "on" : "off"), log_was = log_on;
+      const double limit = limit_env > 0 ? limit_env : log_on ? step * 1.5 : 0;
       double t_end = now_s();
       static int flog = -1, fcount;
       if (flog < 0) flog = getenv("MT3DX_FRAMELOG") ? atoi(getenv("MT3DX_FRAMELOG")) : 0;
       if (flog > 0 && app_racing() && ++fcount > 600 && fcount <= 600 + flog) /* (test: every frame's length and parts, from the race's 600th frame) */
         fprintf(stderr, "frame: t %.3f dt %.2f total %.2f = app %.2f swap %.2f hold %.2f top %.2f\n", t_end - run0, dt * 1e3, (t_end - now) * 1e3, (t_app1 - t_app0) * 1e3, (t_swap1 - p0) * 1e3, (t_end - t_swap1) * 1e3, (now - t_top) * 1e3);
       if (limit > 0 && t_end - now > limit)
-        fprintf(stderr, "hitch: %.1f ms = pre %.1f + app %.1f + after %.1f + swap %.1f + hold %.1f (dt %.1f, screen %d, smooth %d)\n", (t_end - now) * 1e3, (t_app0 - now) * 1e3, (t_app1 - t_app0) * 1e3,
-                (p0 - t_app1) * 1e3, (t_swap1 - p0) * 1e3, (t_end - t_swap1) * 1e3, dt * 1e3, app_screen(), smooth);
+        fprintf(stderr, "hitch: t %.3f %.1f ms = pre %.1f + app %.1f + after %.1f + swap %.1f + hold %.1f (dt %.1f, screen %d, smooth %d, racing %d)\n", t_end - run0, (t_end - now) * 1e3, (t_app0 - now) * 1e3, (t_app1 - t_app0) * 1e3,
+                (p0 - t_app1) * 1e3, (t_swap1 - p0) * 1e3, (t_end - t_swap1) * 1e3, dt * 1e3, app_screen(), smooth, app_racing());
+      if (limit > 0) { /* (and every 600 frames: how long the frames, the swap and the hold took, and how many were over the limit; a swap that takes most of a refresh every frame is a driver queue that is full) */
+        static int n, over;
+        static double sum, mx, swap_sum, swap_mx, hold_sum, app_sum;
+        const double fr = t_end - now, sw = t_swap1 - p0;
+        ++n, sum += fr, swap_sum += sw, hold_sum += t_end - t_swap1, app_sum += t_app1 - t_app0, over += fr > limit;
+        if (fr > mx) mx = fr;
+        if (sw > swap_mx) swap_mx = sw;
+        if (n == 600) {
+          fprintf(stderr, "frames: t %.3f 600 in %.3f s (%.2f fps), avg %.2f max %.1f ms, %d over %.0f ms; app avg %.2f; swap avg %.2f max %.1f; hold avg %.2f (smooth %d, racing %d, display %.0f Hz)\n", t_end - run0, sum,
+                  600.0 / sum, sum / 600 * 1e3, mx * 1e3, over, limit * 1e3, app_sum / 600 * 1e3, swap_sum / 600 * 1e3, swap_mx * 1e3, hold_sum / 600 * 1e3, smooth, app_racing(), refresh_hz);
+          n = over = 0, sum = mx = swap_sum = swap_mx = hold_sum = app_sum = 0;
+        }
+      }
     }
     /* MT3DX_LOG: the frame rate each 2 s, to tell a frozen game from a still screen */
     static int frames;
@@ -883,6 +973,45 @@ static SDL_Joystick *VPAD;
 static struct { double at; int button, axis, down, done, set, value; } VP[64];
 static int n_vp;
 
+/* a virtual joystick for the tests (MT3DX_VPAD, MT3DX_VWHEEL), opened: SDL 2.24's described one (its name shows), 2.0.14's plain one before it,
+ * none before that (issue 74: a Linux container's SDL had no SDL_VirtualJoystickDesc and the build failed) */
+static SDL_Joystick *virtual_open(int type, int axes, int buttons, const char *name) {
+#if SDL_VERSION_ATLEAST(2, 24, 0)
+  SDL_VirtualJoystickDesc d;
+  SDL_zero(d);
+  d.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
+  d.type = (Uint16)type;
+  d.naxes = (Uint16)axes;
+  d.nbuttons = (Uint16)buttons;
+  d.name = name;
+  int index = SDL_JoystickAttachVirtualEx(&d);
+#elif SDL_VERSION_ATLEAST(2, 0, 14)
+  (void)name;
+  int index = SDL_JoystickAttachVirtual((SDL_JoystickType)type, axes, buttons, 0);
+#else
+  (void)type, (void)axes, (void)buttons, (void)name;
+  SDL_SetError("this SDL (before 2.0.14) has no virtual joysticks");
+  int index = -1;
+#endif
+  return index >= 0 ? SDL_JoystickOpen(index) : NULL;
+}
+
+static void virtual_axis(SDL_Joystick *j, int axis, int value) {
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+  SDL_JoystickSetVirtualAxis(j, axis, (Sint16)(value < -32768 ? -32768 : value > 32767 ? 32767 : value));
+#else
+  (void)j, (void)axis, (void)value;
+#endif
+}
+
+static void virtual_button(SDL_Joystick *j, int button, int down) {
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+  SDL_JoystickSetVirtualButton(j, button, down ? SDL_PRESSED : SDL_RELEASED);
+#else
+  (void)j, (void)button, (void)down;
+#endif
+}
+
 static void vpad_init(void) {
   const char *s = getenv("MT3DX_VPAD");
   if (!s) return;
@@ -909,15 +1038,7 @@ static void vpad_init(void) {
         VP[n_vp].at = at + 0.15, VP[n_vp].button = NAMES[k].button, VP[n_vp].axis = NAMES[k].axis, VP[n_vp++].down = 0;
       }
   }
-  SDL_VirtualJoystickDesc d;
-  SDL_zero(d);
-  d.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
-  d.type = SDL_JOYSTICK_TYPE_GAMECONTROLLER;
-  d.naxes = SDL_CONTROLLER_AXIS_MAX;
-  d.nbuttons = SDL_CONTROLLER_BUTTON_MAX;
-  d.name = "virtual pad";
-  int index = SDL_JoystickAttachVirtualEx(&d);
-  VPAD = index >= 0 ? SDL_JoystickOpen(index) : NULL;
+  VPAD = virtual_open(SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_CONTROLLER_AXIS_MAX, SDL_CONTROLLER_BUTTON_MAX, "virtual pad");
   fprintf(stderr, "virtual pad: %s (%d presses)\n", VPAD ? "attached" : SDL_GetError(), n_vp / 2);
 }
 
@@ -940,16 +1061,8 @@ static void vwheel_init(void) {
       VW[n_vw].at = at + 0.15, VW[n_vw].axis = -1, VW[n_vw].button = n, VW[n_vw++].down = 0;
     }
   }
-  SDL_VirtualJoystickDesc d;
-  SDL_zero(d);
-  d.version = SDL_VIRTUAL_JOYSTICK_DESC_VERSION;
-  d.type = SDL_JOYSTICK_TYPE_WHEEL;
-  d.naxes = 6;
-  d.nbuttons = 12;
-  d.name = "Virtual wheel";
-  int index = SDL_JoystickAttachVirtualEx(&d);
-  VWHEEL = index >= 0 ? SDL_JoystickOpen(index) : NULL;
-  if (VWHEEL) SDL_JoystickSetVirtualAxis(VWHEEL, 1, -32768), SDL_JoystickSetVirtualAxis(VWHEEL, 2, -32768);
+  VWHEEL = virtual_open(SDL_JOYSTICK_TYPE_WHEEL, 6, 12, "Virtual wheel");
+  if (VWHEEL) virtual_axis(VWHEEL, 1, -32768), virtual_axis(VWHEEL, 2, -32768);
   fprintf(stderr, "virtual wheel: %s (%d steps)\n", VWHEEL ? "attached" : SDL_GetError(), n_vw);
 }
 
@@ -957,8 +1070,8 @@ static void vwheel_run(double t) {
   for (int i = 0; VWHEEL && i < n_vw; ++i) {
     if (VW[i].done || t < VW[i].at) continue;
     VW[i].done = 1;
-    if (VW[i].axis >= 0) SDL_JoystickSetVirtualAxis(VWHEEL, VW[i].axis, VW[i].value);
-    else SDL_JoystickSetVirtualButton(VWHEEL, VW[i].button, VW[i].down);
+    if (VW[i].axis >= 0) virtual_axis(VWHEEL, VW[i].axis, VW[i].value);
+    else virtual_button(VWHEEL, VW[i].button, VW[i].down);
   }
 }
 
@@ -966,9 +1079,9 @@ static void vpad_run(double t) {
   for (int i = 0; VPAD && i < n_vp; ++i) {
     if (VP[i].done || t < VP[i].at) continue;
     VP[i].done = 1;
-    if (VP[i].set) SDL_JoystickSetVirtualAxis(VPAD, VP[i].axis, VP[i].value);
-    else if (VP[i].button >= 0) SDL_JoystickSetVirtualButton(VPAD, VP[i].button, VP[i].down);
-    else SDL_JoystickSetVirtualAxis(VPAD, VP[i].axis, VP[i].down ? 32767 : 0);
+    if (VP[i].set) virtual_axis(VPAD, VP[i].axis, VP[i].value);
+    else if (VP[i].button >= 0) virtual_button(VPAD, VP[i].button, VP[i].down);
+    else virtual_axis(VPAD, VP[i].axis, VP[i].down ? 32767 : 0);
   }
 }
 
@@ -1048,21 +1161,37 @@ static void pad_axis(int axis, int v) {
 static void fit_window(int ww, int wh, int *fw, int *fh) {
   *fw = ww > 1 ? ww : 1;
   *fh = wh > 1 ? wh : 1;
+  if (P.aspect == 1 || P.aspect == 2) { /* ASPECT RATIO 4:3 or 16:9: the largest of that shape the window holds (fit_offset puts it in the middle) */
+    const long aw = P.aspect == 1 ? 4 : 16, ah = P.aspect == 1 ? 3 : 9;
+    if ((long)*fw * ah > (long)*fh * aw) *fw = (int)(*fh * aw / ah);
+    else *fh = (int)(*fw * ah / aw);
+    if (*fw < 1) *fw = 1;
+    if (*fh < 1) *fh = 1;
+    return;
+  }
   if ((long)*fw * 3 < (long)*fh * 4) *fh = *fw * 3 / 4 > 0 ? *fw * 3 / 4 : 1;
+}
+/* where the game's part sits in the window, from its lower left: FREE at the corner (a taller window keeps it at the bottom), 4:3 and 16:9 in the middle */
+static int boxed(void) { return P.aspect == 1 || P.aspect == 2; }
+static void fit_offset(int ww, int wh, int fw, int fh, int *ox, int *oy) {
+  *ox = boxed() ? (ww - fw) / 2 : 0;
+  *oy = boxed() ? (wh - fh) / 2 : 0;
 }
 
 /* a mouse position in the layout's px, as the touch screen gives them: x from -edge on a wide window */
 static float to_layout_x(int x) {
-  int fw, fh;
+  int fw, fh, ox, oy;
   fit_window(P.win_w, P.win_h, &fw, &fh);
+  fit_offset(P.win_w, P.win_h, fw, fh, &ox, &oy);
   float width = (float)fw * LAYOUT_H / (float)fh, edge = (width - LAYOUT_W) * 0.5f;
   if (edge < 1.0f) edge = 0;
-  return (float)x * (LAYOUT_W + 2.0f * edge) / (float)fw - edge;
+  return (float)(x - ox) * (LAYOUT_W + 2.0f * edge) / (float)fw - edge;
 }
 static float to_layout_y(int y) {
-  int fw, fh;
+  int fw, fh, ox, oy;
   fit_window(P.win_w, P.win_h, &fw, &fh);
-  return (float)(y - (P.win_h - fh)) * LAYOUT_H / (float)fh;
+  fit_offset(P.win_w, P.win_h, fw, fh, &ox, &oy);
+  return (float)(y - (P.win_h - oy - fh)) * LAYOUT_H / (float)fh;
 }
 
 #if defined(_WIN32) && !defined(WMMT_NO_AUTO_ANGLE)
@@ -1081,6 +1210,83 @@ static int angle_wanted(void) {
     SDL_free(base);
   }
   return ok;
+}
+
+/* ANGLE's backend (GRAPHICS API, DEBUG OPTIONS): Vulkan or Direct3D 11, through ANGLE_DEFAULT_PLATFORM, which ANGLE reads when the window's EGL display
+ * is made. Over Direct3D 11 a race at 120 Hz now and then took two refreshes to show a frame, a frame in 12 for seconds at a time (35-47 a race on an
+ * RTX 4090, a stutter); over Vulkan 5, and the stutter was gone. */
+static char angle_platform[16];
+static void angle_platform_set(const char *name) {
+  snprintf(angle_platform, sizeof angle_platform, "%s", name);
+  SetEnvironmentVariableA("ANGLE_DEFAULT_PLATFORM", name); /* (both: ANGLE's C runtime may read either) */
+  _putenv_s("ANGLE_DEFAULT_PLATFORM", name);
+}
+
+/* Vulkan that ANGLE can start on: the loader from System32, an instance, a GPU. The loader is left loaded: ANGLE looks for vulkan-1.dll only in the
+ * program's folder (it failed with "Internal Vulkan error (-3)" without one there), and a DLL already loaded is the one it gets. */
+#if defined(__i386__) || defined(_M_IX86)
+#define VK_CALL __stdcall
+#else
+#define VK_CALL
+#endif
+typedef struct { int sType; const void *pNext; unsigned flags; const void *app; unsigned n_layers; const char *const *layers; unsigned n_ext; const char *const *ext; } vk_instance_info;
+static int vulkan_probe(char *why, size_t n) {
+  HMODULE lib = LoadLibraryExA("vulkan-1.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (!lib) lib = LoadLibraryA("vulkan-1.dll");
+  if (!lib) return snprintf(why, n, "no Vulkan loader (vulkan-1.dll)"), 0;
+  typedef void *(VK_CALL * gipa_fn)(void *, const char *);
+  typedef int(VK_CALL * create_fn)(const vk_instance_info *, const void *, void **);
+  typedef int(VK_CALL * enum_fn)(void *, uint32_t *, void **);
+  typedef void(VK_CALL * destroy_fn)(void *, const void *);
+  gipa_fn gipa = (gipa_fn)(void *)GetProcAddress(lib, "vkGetInstanceProcAddr");
+  create_fn create = gipa ? (create_fn)gipa(NULL, "vkCreateInstance") : NULL;
+  if (!create) return snprintf(why, n, "the Vulkan loader has no vkCreateInstance"), 0;
+  vk_instance_info info = { 1 /* VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO */, NULL, 0, NULL, 0, NULL, 0, NULL };
+  void *inst = NULL;
+  int r = create(&info, NULL, &inst);
+  if (r != 0 || !inst) return snprintf(why, n, "vkCreateInstance failed (%d)", r), 0;
+  enum_fn enumerate = (enum_fn)gipa(inst, "vkEnumeratePhysicalDevices");
+  destroy_fn destroy = (destroy_fn)gipa(inst, "vkDestroyInstance");
+  uint32_t gpus = 0;
+  if (enumerate) enumerate(inst, &gpus, NULL);
+  if (destroy) destroy(inst, NULL);
+  if (!gpus) return snprintf(why, n, "Vulkan has no GPU"), 0;
+  return snprintf(why, n, "%u GPU%s", gpus, gpus > 1 ? "s" : ""), 1;
+}
+
+/* the backend for this start: the environment's ANGLE_DEFAULT_PLATFORM if it names one, else Vulkan unless asked for Direct3D 11 or Vulkan is not there */
+static void angle_backend(int api) {
+  char why[160];
+  const char *env = getenv("ANGLE_DEFAULT_PLATFORM");
+  if (env && *env) {
+    snprintf(angle_platform, sizeof angle_platform, "%s", env);
+    if (!strcmp(env, "vulkan")) vulkan_probe(why, sizeof why); /* (its loader, for ANGLE to find) */
+    fprintf(stderr, "GRAPHICS API: ANGLE on %s (ANGLE_DEFAULT_PLATFORM)\n", env);
+    return;
+  }
+  snprintf(vk_guard_path, sizeof vk_guard_path, "%s/vulkan-check.txt", P.save_dir);
+  FILE *crashed = api == MENU_PC_API_D3D11 ? NULL : fopen(vk_guard_path, "r");
+  if (crashed) { /* (the last start on Vulkan died during what the file says: issue 80) */
+    char what[160] = "its start";
+    if (fgets(what, sizeof what, crashed)) what[strcspn(what, "\r\n")] = 0;
+    fclose(crashed);
+    remove(vk_guard_path);
+    angle_platform_set("d3d11");
+    vk_fell_back = 1;
+    fprintf(stderr, "GRAPHICS API: the last start on Vulkan closed during %s (the graphics driver stopped the game): ANGLE over Direct3D 11 from now on "
+                    "(DEBUG OPTIONS > GRAPHICS API: VULKAN tries it again; a newer graphics driver may fix it)\n", what);
+  } else if (api == MENU_PC_API_D3D11) {
+    angle_platform_set("d3d11");
+    fprintf(stderr, "GRAPHICS API: D3D11 (ANGLE over Direct3D 11)\n");
+  } else if (vulkan_probe(why, sizeof why)) {
+    angle_platform_set("vulkan");
+    vk_on = 1;
+    vk_guard("its start (the window and the first frames)");
+    fprintf(stderr, "GRAPHICS API: VULKAN (ANGLE over Vulkan, %s)\n", why);
+  } else {
+    angle_platform_set("d3d11");
+    fprintf(stderr, "GRAPHICS API: VULKAN asked for, but %s: ANGLE over Direct3D 11\n", why);
+  }
 }
 
 /* this program again with --angle (1: started, the caller leaves; 0: could not, the caller goes on). The log is let go first: the new run keeps it as
@@ -1109,10 +1315,15 @@ static int restart_on_angle(void) {
 
 int main(int argc, char **argv) {
   int w = LAYOUT_W, h = LAYOUT_H, fullscreen = 0, sized = 0;
+  int use_loader_thread_cli = 0;
+#ifdef WMMT_MACOS
+  int use_loader_thread = getenv("MT3DX_LOADER_THREAD") ? atoi(getenv("MT3DX_LOADER_THREAD")) != 0 : 1; /* (on by default here: the menu frames' spare time hitched the races on an M2; MT3DX_LOADER_THREAD=0 turns it off) */
+#else
   int use_loader_thread = getenv("MT3DX_LOADER_THREAD") != NULL;
+#endif
   const char *data = NULL, *save = NULL;
   for (int i = 1; i < argc; ++i) {
-    if (!strcmp(argv[i], "--loader-thread")) use_loader_thread = 1;
+    if (!strcmp(argv[i], "--loader-thread")) use_loader_thread = use_loader_thread_cli = 1;
     else if (!strcmp(argv[i], "--save") && i + 1 < argc) save = argv[++i];
     else if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &w, &h), sized = 1;
     else if (!strcmp(argv[i], "--fullscreen")) fullscreen = 1;
@@ -1153,11 +1364,24 @@ int main(int argc, char **argv) {
     }
     fclose(f);
   }
-  if (save == base_save) {
+  if (save) { /* (the save folder is made, the default one and a --save one alike, with the folders above it: a --save that did not exist yet kept nothing, not the records, not the options) */
+    char tmp[1100];
+    snprintf(tmp, sizeof tmp, "%s", save);
+    for (char *p = tmp + 1; *p; ++p) {
+      if (*p != '/' && *p != '\\') continue;
+      char c = *p;
+      *p = 0;
 #ifdef _WIN32
-    _mkdir(save);
+      if (!(p > tmp && p[-1] == ':')) _mkdir(tmp);
 #else
-    mkdir(save, 0755);
+      mkdir(tmp, 0755);
+#endif
+      *p = c;
+    }
+#ifdef _WIN32
+    _mkdir(tmp);
+#else
+    mkdir(tmp, 0755);
 #endif
   }
   /* a desktop window opens at a size worth looking at (the layout is 4:3); --size, the CRT and the Pi's fullscreen set their own */
@@ -1208,7 +1432,12 @@ int main(int argc, char **argv) {
     wheel_diag_dir(P.save_dir);
   }
   P.mx = SDL_CreateMutex();
+#ifdef WMMT_MACOS
+  /* macOS has no OpenGL ES: the game's GLES2 calls run over the desktop 2.1 profile
+   * (platform/macos/gl_mac.c), asked for below */
+#else
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+#endif
   SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 8);
   SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, 8);
   SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, 8);
@@ -1223,18 +1452,19 @@ int main(int argc, char **argv) {
     if (SDL_GetDisplayUsableBounds(0, &area) == 0 && h > area.h * 92 / 100) h = area.h * 92 / 100, w = h * 4 / 3;
   }
   /* (Windows: the window stays hidden until the graphics card is known: an AMD one goes to ANGLE, which means starting again) */
-  int check_amd = 0;
+  int check_amd = 0; /* (no longer set: every card starts on ANGLE unless the GRAPHICS API says OPENGL; the AMD restart below stays for --native-gl's sake) */
 #if defined(_WIN32) && !defined(WMMT_NO_AUTO_ANGLE)
-  check_amd = !P.angle && !P.native_gl && !getenv("MT3DX_NATIVE_GL") && !getenv("MT3DX_NOGL") && angle_wanted();
-#endif
-#if defined(_WIN32) && !defined(WMMT_NO_AUTO_ANGLE)
-  if (check_amd) { /* a screen of 90 Hz or more starts on ANGLE too: the NVIDIA driver's own OpenGL ES let the frame queue run empty and refill every 3 s there (a hitch in smooth motion's
-                    * 120 fps), ANGLE's Direct3D 11 swap chain did not (5 races in a row: every 10 s average within 8.34-8.40 ms at 120 Hz) */
-    SDL_DisplayMode dm;
-    if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.refresh_rate >= 90) {
-      P.angle = 1, check_amd = 0;
-      fprintf(stderr, "the screen runs at %d Hz: starting on ANGLE (--native-gl or a native-gl.txt beside the exe keeps the driver's OpenGL ES)\n", dm.refresh_rate);
+  /* The GRAPHICS API (DEBUG OPTIONS): ANGLE (over Vulkan, or Direct3D 11) wherever its libEGL.dll is beside the program, or the driver's own OpenGL ES.
+   * Before, ANGLE was only for AMD cards (their OpenGL ES drew stale frames, issue 33, and lifted the blacks, issue 15) and screens of 90 Hz or more
+   * (the NVIDIA driver's frame queue hitched every 3 s in smooth motion). --angle, --native-gl, MT3DX_NATIVE_GL and a native-gl.txt still decide first. */
+  {
+    int pc[3];
+    app_pc_pref(P.save_dir, pc);
+    if (!P.angle && !P.native_gl && !getenv("MT3DX_NATIVE_GL") && !getenv("MT3DX_NOGL") && angle_wanted()) {
+      if (pc[0] == MENU_PC_API_OPENGL) P.native_gl = 1, fprintf(stderr, "GRAPHICS API: OPENGL (the driver's own OpenGL ES)\n");
+      else P.angle = 1;
     }
+    if (P.angle) angle_backend(pc[0]);
   }
 #endif
   Uint32 flags = SDL_WINDOW_OPENGL | (check_amd ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN) | SDL_WINDOW_RESIZABLE | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
@@ -1250,6 +1480,14 @@ int main(int argc, char **argv) {
     if (P.angle || getenv("MT3DX_NOGL")) snprintf(first, sizeof first, "test: no driver"), !P.angle && atoi(getenv("MT3DX_NOGL")) == 2 ? SDL_setenv("SDL_VIDEO_EGL_DRIVER", "bogus_egl.dll", 1) : 0; /* (2: and no ANGLE either) */
     SDL_SetHint(SDL_HINT_OPENGL_ES_DRIVER, "1");
     P.win = SDL_CreateWindow("Super3DX+", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags);
+#if defined(_WIN32) && !defined(WMMT_NO_AUTO_ANGLE)
+    if (!P.win && !strcmp(angle_platform, "vulkan")) { /* (Vulkan was there but ANGLE could not start on it: Direct3D 11, as before) */
+      fprintf(stderr, "GRAPHICS API: ANGLE over Vulkan did not start (%s): ANGLE over Direct3D 11\n", SDL_GetError());
+      angle_platform_set("d3d11");
+      vk_on = 0, vk_guard_clear(); /* (a failure it came back from, not a crash) */
+      P.win = SDL_CreateWindow("Super3DX+", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h, flags);
+    }
+#endif
     if (!P.win) {
       fprintf(stderr, "no window with EGL either: %s\n", SDL_GetError());
       char msg[900];
@@ -1265,9 +1503,14 @@ int main(int argc, char **argv) {
     fprintf(stderr, "window made through EGL\n");
     P.via_egl = 1;
   }
-  /* OpenGL ES 3 where there is, else 2 */
+  /* OpenGL ES 3 where there is, else 2 (macOS: the legacy 2.1 profile, the newest with
+   * the GLSL the game's shaders are written in) */
+#ifdef WMMT_MACOS
+  static const int versions[1][2] = { { 2, 1 } };
+#else
   static const int versions[2][2] = { { 3, 0 }, { 2, 0 } };
-  for (int v = 0; v < 2 && !P.ctx; ++v) {
+#endif
+  for (int v = 0; v < (int)(sizeof versions / sizeof versions[0]) && !P.ctx; ++v) {
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, versions[v][0]);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, versions[v][1]);
     P.ctx = SDL_GL_CreateContext(P.win);
@@ -1281,7 +1524,7 @@ int main(int argc, char **argv) {
                              NULL);
     return 1;
   }
-#ifdef WMMT_WIN
+#if defined(WMMT_WIN) || defined(WMMT_MACOS)
   { /* no GL library to link: the entry points are looked up in the driver (build.py's trampolines) */
     int missing = gl_load();
     if (missing) fprintf(stderr, "%d GL functions missing from the driver\n", missing);
@@ -1325,6 +1568,9 @@ int main(int argc, char **argv) {
    * of its own. Off by default: with Mesa's Direct3D 12 driver on WSLg the game thread's swap and the loader's texture
    * upload deadlock (the game waits for a GPU fence, the loader for a driver lock), freezing the whole player at the first
    * Start press. Without it the game loads in the menu frames' spare time, as it is made to. */
+#ifdef WMMT_MACOS
+  if (!getenv("MT3DX_LOADER_THREAD") && !use_loader_thread_cli) use_loader_thread = app_loader_pref(P.save_dir); /* (the options' BACKGROUND LOADING, unless the environment or the command line says) */
+#endif
   if (use_loader_thread) {
     SDL_GL_SetAttribute(SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1);
     P.load_win = SDL_CreateWindow("loader", 0, 0, 16, 16, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
@@ -1345,7 +1591,6 @@ int main(int argc, char **argv) {
   vwheel_init();
   const double vpad_t0 = now_s();
   int left_down = 0;
-  int finger_down = 0; /* a touchscreen (Switch): if switch-sdl2 also makes mouse events from a touch, ignore them */
   const double quit_at = getenv("MT3DX_AUTOQUIT") ? now_s() + atof(getenv("MT3DX_AUTOQUIT")) : 0; /* tests: leave after n s */
   while (!P.quit && !P.fail) {
     SDL_Event e;
@@ -1407,6 +1652,7 @@ int main(int argc, char **argv) {
     if (P.fs_want != P.fs_now) { /* the window mode the game options (or F11) chose */
       P.fs_now = P.fs_want;
       fprintf(stderr, "window mode: %s\n", P.fs_now ? "fullscreen" : "windowed");
+      vk_guard(P.fs_now ? "the switch to fullscreen" : "the switch to a window");
       SDL_SetWindowFullscreen(P.win, P.fs_now ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
     }
     {
@@ -1432,6 +1678,8 @@ int main(int argc, char **argv) {
     case SDL_JOYBUTTONUP:
     case SDL_JOYHATMOTION: wheel_event(&e); break;
     case SDL_WINDOWEVENT:
+      /* the close button of the game window (SDL only sends SDL_QUIT when the last window closes, and the loading thread's hidden window is one more) */
+      if (e.window.event == SDL_WINDOWEVENT_CLOSE && e.window.windowID == SDL_GetWindowID(P.win)) P.quit = 1;
       if (e.window.event == SDL_WINDOWEVENT_SIZE_CHANGED) {
         SDL_GetWindowSize(P.win, &P.win_w, &P.win_h);
         /* a window narrower than 4:3 is made 4:3 (the layout has nothing to show above it) */
@@ -1442,33 +1690,18 @@ int main(int argc, char **argv) {
       }
       break;
     case SDL_MOUSEBUTTONDOWN:
-      if (!finger_down && e.button.button == SDL_BUTTON_LEFT) {
+      if (e.button.button == SDL_BUTTON_LEFT) {
         left_down = 1;
         push_ev(0, TOUCH_BEGAN, to_layout_x(e.button.x), to_layout_y(e.button.y));
       }
       break;
     case SDL_MOUSEMOTION:
-      if (!finger_down && left_down) push_ev(0, TOUCH_MOVED, to_layout_x(e.motion.x), to_layout_y(e.motion.y));
+      if (left_down) push_ev(0, TOUCH_MOVED, to_layout_x(e.motion.x), to_layout_y(e.motion.y));
       break;
     case SDL_MOUSEBUTTONUP:
-      if (!finger_down && e.button.button == SDL_BUTTON_LEFT && left_down) {
+      if (e.button.button == SDL_BUTTON_LEFT && left_down) {
         left_down = 0;
         push_ev(0, TOUCH_ENDED, to_layout_x(e.button.x), to_layout_y(e.button.y));
-      }
-      break;
-    /* Touchscreens (Switch, tablets): SDL reports the position normalised to
-     * the window, so it goes through the same letterbox mapping as the mouse. */
-    case SDL_FINGERDOWN:
-      finger_down = 1;
-      push_ev(0, TOUCH_BEGAN, to_layout_x((int)(e.tfinger.x * P.win_w)), to_layout_y((int)(e.tfinger.y * P.win_h)));
-      break;
-    case SDL_FINGERMOTION:
-      if (finger_down) push_ev(0, TOUCH_MOVED, to_layout_x((int)(e.tfinger.x * P.win_w)), to_layout_y((int)(e.tfinger.y * P.win_h)));
-      break;
-    case SDL_FINGERUP:
-      if (finger_down) {
-        finger_down = 0;
-        push_ev(0, TOUCH_ENDED, to_layout_x((int)(e.tfinger.x * P.win_w)), to_layout_y((int)(e.tfinger.y * P.win_h)));
       }
       break;
     case SDL_KEYDOWN:
@@ -1497,11 +1730,16 @@ int main(int argc, char **argv) {
     _exit(1);
   }
   SDL_WaitThread(P.game, NULL);
+  if (vk_guard_frames > 0) vk_guard_clear(); /* (quit within the check's 3 s: no crash) */
   if (P.audio) SDL_CloseAudioDevice(P.audio);
   SDL_Quit();
   if (P.log_file[0]) { /* (the log closed and scrubbed of public addresses, room codes and user names: it is attached to bug reports) */
     fflush(stderr);
+#ifdef _WIN32
     if (freopen("NUL", "w", stderr)) log_scrub_file(P.log_file);
+#else
+    if (freopen("/dev/null", "w", stderr)) log_scrub_file(P.log_file);
+#endif
   }
 #ifdef __linux__
   /* the console (the game run by its systemd service, as the Pi's: INVOCATION_ID) shuts down with EXIT; a player run by hand just closes */

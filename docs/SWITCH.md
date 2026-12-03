@@ -1,9 +1,11 @@
 # Super3DX+NX — Nintendo Switch port
 
-`platform/switch/` builds `super3dx+nx.nro`, a Switch homebrew build of the same
-game code as the Windows, Linux and Android players. It uses **devkitA64 +
-libnx + switch-sdl2 (SDL2-for-Switch)** and reuses the normal SDL2 backend in
-`platform/sdl2/`; there is no separate game engine in this folder.
+`platform/switch/` builds `super3dx+nx.nro`, a Nintendo Switch homebrew port of
+upstream **Super3DX+ v1.1.2** using **devkitA64 + libnx + switch-sdl2 + switch-mesa**.
+It includes a dedicated Switch frontend (`main_switch.c`), native Switch HD Rumble,
+official Horizon OS DVFS clock boost via `clkrst` (`sys-clk` compatible), physical
+Switch button labels, and POSIX/GLES shims (`nxport.h`, `include/sys/mman.h`) so
+upstream `src/` files stay unmodified.
 
 > Status: **tested on Switch hardware with the Export (English) build.** The
 > Japan (JPN) build has not been tried on Switch; use it at your own risk and
@@ -66,11 +68,37 @@ PowerShell):
 
 ## 3. Build
 
+### Option A — Guided Setup (Recommended: reuses an already-built desktop port)
+
+Just like upstream's Android and Raspberry Pi setups, run the main desktop setup
+first (`./setup.sh` on Linux/macOS or `setup.bat` on Windows) so your converted
+`Super3DXPlus-Export/` (or `Super3DXPlus-Japan/`) build already exists, then run:
+
+```bash
+./setup-switch.sh
+# or point directly at an existing build from another folder (e.g. a Linux build):
+./setup-switch.sh /path/to/Super3DXPlus-Export
+```
+
+On Windows, double-click `setup-switch.bat` (or drag & drop your `Super3DXPlus-Export`
+folder onto it). Pass `-y` / `--yes` to auto-accept installation prompts. It reuses
+your already-converted `data/`, checks for and offers to install any missing build tools
+(`.super3dx/venv`, portable Zig, and devkitPro / Switch portlibs), regenerates only the
+fast C headers + synchronized `phys.img` when needed, builds `super3dx+nx.nro`, and
+stages `output-switch/switch/super3dx+nx/` ready to copy to your SD card.
+
+### Option B — Direct NRO Compile
+
 ```bash
 make -C platform/switch
 # or, from the project root:
 python build.py switch
 ```
+
+On **Linux x86_64**, if system `DEVKITPRO` is not installed, `python3 build.py switch`
+(or `python3 platform/switch/build_switch.py`) automatically downloads a self-contained
+portable devkitPro toolchain into `platform/switch/.devkitpro/` (which can be deleted
+at any time with `python3 platform/switch/build_switch.py clean-dkp`).
 
 On Windows, `python build.py switch` launches devkitPro's MSYS2 shell itself
 (`C:\devkitPro\msys2\usr\bin\bash.exe` by default), so `make` does not have to be
@@ -122,10 +150,11 @@ sdmc:/switch/
     └── save/                 ← created automatically on first launch
 ```
 
-The NRO and `data/` must be **siblings directly inside** `super3dx+nx/`. Do not
-nest another folder inside, and do not rename the NRO or the `data` folder. The
-game looks for `sdmc:/switch/super3dx+nx/data/menu.bin`; if it is missing, it
-writes the reason to `save/log.txt` and exits.
+The `.nro` supports **dynamic folders**: you can rename the folder or the `.nro`
+(or place both together anywhere on `sdmc:/`, e.g. `sdmc:/switch/wmmt3dx/`). Keep
+`data/` beside the `.nro` (or inside `sdmc:/switch/<any_folder>/data/` for emulators
+like Ryujinx where `argv[0]` has no SD path). If `data/menu.bin` is missing, the game
+writes the reason to `save/log.txt` beside the `.nro` and exits.
 
 ### Step C — launch
 
@@ -141,16 +170,35 @@ contains only this project's code, so it can be shared on its own.
 
 ## 5. Controls
 
-- **Menus:** the arcade game's menus are touch screens. Touch the Switch screen
-  directly — switch-sdl2 delivers touch as SDL finger events, and the SDL
-  backend maps them into game taps (including letterboxing on the 16:9 screen).
-- **Racing:** a Pro Controller or Joy-Con through SDL game-controller input.
-  Steering/accelerate/brake, shift, camera, reset and transmission are the
-  normal SDL bindings; the exact keys are in `docs/INPUT.md`.
-- **Versus:** LAN play uses the same `net.c` code as the desktop player. Both
-  machines must be on the same network and run the same build.
+Physical Nintendo Switch button labels match the in-game labels (`A` is the physical
+East button, `B` is South, etc.). All controls can be rebound in **CONTROLS** and are
+saved to `save/bindings`.
 
-## 6. Known limits / things to check on real hardware
+| Switch Input | Menu Action (Default) | Race Action (Default) |
+| :--- | :--- | :--- |
+| **A** (East) | Confirm / OK | Gas (Digital) |
+| **B** (South) | Back / Cancel | Brake (Digital) |
+| **ZR** | — | Gas (Trigger) |
+| **ZL** | Back / Cancel | Brake (Trigger) |
+| **R** | — | Shift Up |
+| **L** | — | Shift Down |
+| **Y** (West) | View / Change Screen | Change Camera View |
+| **X** (North) | — | Headlight Flash |
+| **+ (Plus)** | Start / Confirm | Pause Race |
+| **- (Minus)** | View / Change Screen | Change Camera View |
+| **Left Stick / D-Pad** | Navigate Menus | Steer Left / Right (D-Pad Up/Down also Shift) |
+| **Touchscreen** | Tap Menu Buttons | Touch HUD (if launched with `--hud touch`) |
+
+- **Versus (LAN / Online):** Uses the shared `net.c` / `vs_host.c` implementation (protocol `VS_BUILD 173` in v1.1.2). All machines must run the same protocol version.
+
+## 6. Performance, Clocks & Known Limits
+
+- **DVFS Clock Boost (`clkrst`):** On startup, `main_switch.c` requests Horizon OS's
+  official maximum DVFS table clocks (`1785 MHz CPU / 768 MHz GPU (460.8 MHz fallback) / 1600 MHz EMC`)
+  and immediately closes the `clkrst` sessions so `sys-clk` / overclock overlays can
+  still override clocks at any time. Original clocks are restored on exit.
+- **Full RAM Mode Required:** Always launch via **Title Takeover** (hold `R` while
+  launching an installed title) or a forwarder — Applet Mode does not have enough RAM.
 
 - The homebrew uses GLES2 through switch-mesa. If the screen stays black, check
   `save/log.txt`; the first thing to try is removing the `-lEGL -lGLESv2` from
