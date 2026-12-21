@@ -71,6 +71,9 @@ float anm_sprite_width(int sprite);
 float anm_sprite_height(int sprite);
 /* A packed sprite's picture as a GL texture (0 if there is none), for what is drawn in the world */
 unsigned anm_sprite_texture(int sprite);
+/* Every frame drawn from now on in a colour of its own: each record's c * mul + add, then times `mul` and plus `add` (grey, all three
+ * channels alike); anm_tint(1, 0) sets it back. (The pause menu's grey EXIT disc, made from the arcade's blue one.) */
+void anm_tint(float mul, float add);
 /* Cover the screen with one colour (a = opacity); the white flash when the game starts. */
 void anm_fill(float r, float g, float b, float a);
 

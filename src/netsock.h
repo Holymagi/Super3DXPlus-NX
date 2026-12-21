@@ -2,22 +2,21 @@
 #ifndef NETSOCK_H
 #define NETSOCK_H
 
-#ifdef __SWITCH__
-#include <switch/result.h>
-#include <switch/services/nifm.h>
-#include <switch/services/ssl.h>
-#include <switch/runtime/devices/socket.h>
-#endif
-
-/* One process-wide socket-stack init, in net.c (or net_stub.c). */
-int net_sock_init(void);
-
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 typedef SOCKET net_fd;
 #define NET_NOFD INVALID_SOCKET
 #define net_fd_ok(fd) ((fd) != INVALID_SOCKET)
+static inline int net_sock_init(void) {
+  static int done;
+  if (!done) {
+    WSADATA w;
+    if (WSAStartup(MAKEWORD(2, 2), &w) != 0) return -1;
+    done = 1;
+  }
+  return 0;
+}
 static inline void net_fd_close(net_fd fd) { closesocket(fd); }
 static inline void net_fd_nonblock(net_fd fd) {
   u_long on = 1;
@@ -44,6 +43,7 @@ typedef int net_ssize;
 typedef int net_fd;
 #define NET_NOFD (-1)
 #define net_fd_ok(fd) ((fd) >= 0)
+static inline int net_sock_init(void) { return 0; }
 static inline void net_fd_close(net_fd fd) { close(fd); }
 static inline void net_fd_nonblock(net_fd fd) { fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK); }
 static inline void net_fd_exclusive(net_fd fd) { (void)fd; } /* (a bound UDP port is refused to a second bind without SO_REUSEADDR) */

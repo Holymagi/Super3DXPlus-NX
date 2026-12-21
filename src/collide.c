@@ -7,7 +7,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#if !defined(_WIN32) && !defined(__SWITCH__)
+#ifndef _WIN32
 #include <sys/mman.h>
 #endif
 
@@ -20,7 +20,7 @@ typedef struct {
 
 /* the file in memory: mapped, or (Windows has no mmap) read whole */
 static void *map_file(const char *path, size_t *size) {
-#if defined(_WIN32) || defined(__SWITCH__)
+#ifdef _WIN32
   FILE *f = fopen(path, "rb");
   if (!f) return NULL;
   fseek(f, 0, SEEK_END);
@@ -44,7 +44,7 @@ static void *map_file(const char *path, size_t *size) {
 }
 
 static void unmap_file(void *p, size_t size) {
-#if defined(_WIN32) || defined(__SWITCH__)
+#ifdef _WIN32
   (void)size;
   free(p);
 #else

@@ -17,8 +17,11 @@ To build the other version too, run it again and pick the other game folder.
 
 **Updating.** After a new version of Super3DX+ (`git pull` in a checkout, or a new ZIP copied over the old folder, keeping your `Super3DXPlus-*` folders and `.super3dx`),
 run the setup again. Each finished build carries a `build-info.json` (a fingerprint of the data tools, the game's `main`, the date and the source commit). If the data
-tools have not changed it only regenerates the sources and rebuilds the player (a few minutes) and leaves the data and `save/` alone; if they changed, it converts the data
-again (about an hour) and copies your saves into the new build. `python build.py wizard --full` forces a complete rebuild. The setup checks GitHub for a newer version first (`python build.py update` does only that; `SUPER3DX_NO_UPDATE=1` skips it): in a git checkout it offers `git pull`, otherwise it downloads the latest files and replaces the ones that differ, keeping the old copies in `build/update-backup/` (`tools/updater.py`). If the setup's own files changed it restarts itself, and it remembers the game folder of your last build.
+tools have not changed it only regenerates the sources and rebuilds the player (a few minutes) and leaves the data and `save/` alone; if only the converter of a quick
+step changed (`build.py` STEP_ONLY: the menus' extra pictures `menu_extra.bin`, the sound effects, the course selects' miniatures `minicourse.wpk`, the
+ten maps; seconds each), it redoes that step too and copies its files into the build's `data`; if anything
+else changed, it converts the data again (about an hour) and copies your saves into the new build. (`build-info.json` keeps a fingerprint of the tools without the quick
+steps' files and one per quick step; a build from before those, such as 1.1.0's, is matched by its whole fingerprint in `build.py` UPGRADES.) `python build.py wizard --full` forces a complete rebuild. The setup checks GitHub for a newer version first (`python build.py update` does only that; `SUPER3DX_NO_UPDATE=1` skips it): in a git checkout it offers `git pull`, otherwise it downloads the latest files and replaces the ones that differ, keeping the old copies in `build/update-backup/` (`tools/updater.py`). If the setup's own files changed it restarts itself, and it remembers the game folder of your last build.
 
 **Raspberry Pi and Android.** Run `setup-pi.bat` / `./setup-pi.sh` and `setup-android.bat` / `./setup-android.sh` after the main setup (below). Everything it prints is also saved in `build/logs/setup-<date>.txt`; if it
 stops, it says in plain words what probably happened and what to do. If you ask for help, attach that file.
@@ -48,6 +51,15 @@ On Linux: `sudo apt install build-essential libsdl2-dev libegl1-mesa-dev libgles
 `pip install -r tools/requirements.txt` (use a virtual environment if pip refuses: `python3 -m venv .venv && . .venv/bin/activate`), then
 `python3 build.py all /path/to/your/game/folder`; run `build/linux/package/play.sh`.
 
+On macOS: `xcode-select --install` (the C compiler), `brew install sdl2 ffmpeg`, then
+`pip3 install -r tools/requirements.txt` (or let the setup make `.super3dx/venv`), then
+`python3 build.py all /path/to/your/game/folder`; run `build/macos/package/play.command`, or
+double-click `Super3DX+.app` in that folder. macOS has no OpenGL ES: the player asks SDL for
+a desktop OpenGL 2.1 context and `platform/macos/gl_mac.c` runs the GLES2 renderer on it
+(the EXT/APPLE entry points for framebuffers, mipmaps, blits and vertex arrays, and the
+shaders' precision qualifiers translated to GLSL 1.20). Apple has deprecated OpenGL but
+still ships it, so this works without any extra libraries.
+
 ## If something goes wrong
 
 - The setup's log is `build/logs/setup-<date>.txt`; each conversion step also has its own `build/logs/<step>.log`. Open an issue and attach the newest.
@@ -75,8 +87,8 @@ physics recompiled from `main`; `src/phys/phys_rc.c` is about 18 MB). Both stay 
 |---|---|---|
 | Python 3.9+ and the packages | python.org, then `pip install -r tools/requirements.txt` | the same (`python3`) |
 | a C compiler | **Zig** (`python build.py setup-zig`, no installer) or MinGW-w64 (MSYS2: `pacman -S mingw-w64-x86_64-gcc`) | gcc or clang (`apt install build-essential`) |
-| SDL2 development files | `python build.py setup-sdl2` (the mingw package, from libsdl.org's release) | `apt install libsdl2-dev libegl1-mesa-dev libgles2-mesa-dev` |
-| ffmpeg with the Bink decoder (sound, movies) | a full build: `winget install Gyan.FFmpeg`, or set `FFMPEG` | `apt install ffmpeg` |
+| SDL2 development files | `python build.py setup-sdl2` (the mingw package, from libsdl.org's release) | `apt install libsdl2-dev libegl1-mesa-dev libgles2-mesa-dev` (macOS: `brew install sdl2`) |
+| ffmpeg with the Bink decoder (sound, movies) | a full build: `winget install Gyan.FFmpeg`, or set `FFMPEG` | `apt install ffmpeg` (macOS: `brew install ffmpeg`) |
 | a C++ demangler | built automatically with Zig (`tools/demangle.cpp`); nothing to install | `c++filt` (binutils; or any C++ compiler builds the helper) |
 | fonts for a few menu pictures | Arial (already there); the converter looks in `C:\Windows\Fonts` | Nimbus Sans / DejaVu (`apt install fonts-urw-base35 fonts-dejavu fonts-noto-cjk`) |
 
@@ -112,13 +124,14 @@ data and saves next to it (`play.bat --size 1280x960` for a bigger window; the l
 
 Run it: double-click `super3dx.exe` (it takes `data/` and `save/` from beside itself, opens at 1280x960 and has the high-quality effects on; `play.bat` is optional), or from a shell: `build\windows\super3dx.exe [data] [--save save] [--size WxH] [--fullscreen]`. `MT3DX_HQ=0` turns the effects off (a slow GPU). Controls and remapping: `docs/INPUT.md`.
 
-**AMD graphics, and screens of 90 Hz or more, on Windows start on ANGLE.** The player checks the graphics card's name once the window exists, and on an AMD / Radeon card starts itself again on the bundled ANGLE (`libEGL.dll` and `libGLESv2.dll` beside the exe: OpenGL ES over Direct3D 11) in place of AMD's own OpenGL ES, which showed lifted blacks (issue 15) and, on a Radeon RX 9070 XT, every other frame of a race from a stale buffer (issue 33). The log says so (`ANGLE chosen automatically`). A screen of 90 Hz or more (checked before the window is made) starts on ANGLE too, whatever the card: at 120 Hz the NVIDIA driver's own OpenGL ES let its frame queue run empty and fill again every 3 s, a hitch the game's smooth motion shows, and ANGLE's Direct3D 11 swap chain did not (the log says `the screen runs at N Hz: starting on ANGLE`). To keep the driver's own OpenGL ES instead:
+**Windows draws through ANGLE over Vulkan.** The bundled ANGLE (`libEGL.dll`, `libGLESv2.dll` and the Vulkan loader `vulkan-1.dll` beside the exe, `third_party/angle/README.md`) runs the game's OpenGL ES on Vulkan, on every graphics card. At 120 Hz on an RTX 4090 ANGLE over Direct3D 11 now and then took two refreshes to show a frame (a frame in 12 for seconds at a time, a stutter), and the NVIDIA driver's own OpenGL ES did not wait for the screen at all for one player; over Vulkan the frames came evenly. Where Vulkan is missing or will not start the player falls back to ANGLE over Direct3D 11 by itself. The log's first lines say which it got (`GRAPHICS API: VULKAN (ANGLE over Vulkan, 1 GPU)`, or why not). The choice is the **GRAPHICS API** row of DEBUG OPTIONS (VULKAN, D3D11, OPENGL: the driver's own OpenGL ES; from the next start); next to it **FRAME PACING** (AUTO: the screen paces the game; HOLD: the game's own clock as well, as before; GPU WAIT: a wait for the GPU after each frame; VRR CAP: no vsync, a few frames a second under the refresh, for G-Sync and FreeSync screens) and the **FRAME TIMING LOG** (each slow frame and a summary every 600 frames in `log.txt`, for a stutter report). Before, only AMD cards (their OpenGL ES showed lifted blacks, issue 15, and on a Radeon RX 9070 XT every other frame of a race from a stale buffer, issue 33) and screens of 90 Hz or more started on ANGLE, over Direct3D 11. To keep the driver's own OpenGL ES:
 
+- in the game: DEBUG OPTIONS > GRAPHICS API > OPENGL;
 - for one run: `super3dx.exe --native-gl` (or the variable `MT3DX_NATIVE_GL=1`);
-- for good, without a command line: an empty file named `native-gl.txt` next to `super3dx.exe`;
-- for a build that never switches: `set WMMT_NO_AUTO_ANGLE=1` before `python build.py exe`.
+- for good, without the menu: an empty file named `native-gl.txt` next to `super3dx.exe`;
+- for a build that never uses ANGLE by itself: `set WMMT_NO_AUTO_ANGLE=1` before `python build.py exe`.
 
-`super3dx.exe --angle` still forces ANGLE on any card. Without the two ANGLE files beside the exe nothing switches.
+`super3dx.exe --angle` forces ANGLE whatever the option says; `ANGLE_DEFAULT_PLATFORM=d3d11` (or `vulkan`) in the environment picks its backend over the option. Without the ANGLE files beside the exe the driver's own OpenGL ES is used.
 
 ## Raspberry Pi 5
 

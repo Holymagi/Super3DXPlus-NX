@@ -331,7 +331,8 @@ void render_blur_size(int *w, int *h);
 /* A phone of today's (Android): the 3D from then on through a multisampled (samples) half-float
  * target with a bloom (its share bloom) and a highlights' roll-off, by render_blur_begin/end
  * every frame. 0 if the GPU has not what it takes (and nothing changes). */
-int render_hq(int samples, float bloom);
+int render_hq(int samples, float bloom); /* (samples 1: none, the rest of the chain as it is) */
+void render_hq_scale(float scale);
 /* With render_hq: screen-space ambient occlusion of strength k (0 none, 1 full), from the
  * depth of each frame whose view render_hq_view gave (the race's): near and far planes, the
  * tangents of the half angles across (x) and up (y). */
@@ -387,10 +388,14 @@ typedef struct {
  * the end of the frame's drawing; p's fog is set back afterwards. */
 #define RENDER_MAX_SPRITES 4096
 void render_sprites(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p);
+/* a 1 x 1 white texture (for sprites drawn by their vertex colour alone: the tail lamp trails) */
+uint32_t render_white_tex(void);
 /* the same added by their own colour (glBlendFunc(GL_SRC_COLOR, GL_ONE): clCarSpotLight's) */
 void render_sprites_by_colour(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p);
 /* the same blended over what is there by their alpha (the tyre marks) */
 void render_sprites_over(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p);
+/* the same, fogged as the scene is (the world's own things drawn this way: the factory smoke) */
+void render_sprites_over_fogged(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p);
 void render_sprites_ontop(const mat4 *proj, const render_vertex *v, int n_quads, uint32_t tex, render_params *p);
 
 #endif

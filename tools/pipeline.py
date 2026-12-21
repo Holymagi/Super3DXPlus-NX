@@ -10,7 +10,8 @@
 before `convert`, and both before the player is built (`python build.py exe`). Every conversion step has a time limit and a
 log (build/logs/<step>.log); the first failed step stops the run and says which (--keep-going carries on and lists them all),
 so a half-converted data set cannot pass for a finished one. Needs the Python packages of tools/requirements.txt, and for
-`convert` an ffmpeg with the Bink decoder and libx264/libvorbis (found on PATH, or named by FFMPEG).
+`convert` an ffmpeg with the Bink decoder and libx264 (and a Vorbis encoder: libvorbis, or ffmpeg's own in 9.0 and later,
+which dropped the external library; tools/pipeline.py picks whichever the ffmpeg has) (found on PATH, or named by FFMPEG).
 """
 import argparse
 import os
@@ -32,6 +33,22 @@ def sh(*cmd, env=None, cwd=ROOT, stdout=None, check=True):
         what = "the program " + str(cmd[0]) if not os.path.isfile(str(cmd[0])) and not shutil.which(str(cmd[0])) else "the folder " + str(cwd) if not os.path.isdir(str(cwd)) else str(e)
         sys.exit("could not start a program: %s was not found (%s)."
                  "\nIf it is ffmpeg, install it (Windows: winget install Gyan.FFmpeg) or set FFMPEG to its full path, then run setup again." % (what, e))
+
+
+_vorbis = None
+
+
+def vorbis_args(ff):
+    """the Vorbis encoder this ffmpeg has: libvorbis where it was built with the library, else ffmpeg's own
+    (9.0 dropped the external library; its encoder is experimental, hence -strict -2), with the same quality"""
+    global _vorbis
+    if _vorbis is None:
+        try:
+            encoders = subprocess.run([ff, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+        except OSError:
+            encoders = ""
+        _vorbis = (["-c:a", "libvorbis"] if "libvorbis" in encoders else ["-c:a", "vorbis", "-strict", "-2"]) + ["-q:a", "4"]
+    return _vorbis
 
 
 # ---------------------------------------------------------------------------------------------- the dump's view
@@ -200,6 +217,7 @@ def gen(arcade, phys):
     print("story and 10-in-a-row...")
     run("tools/rivaldb.py", main, os.path.join(d, "characar"))
     run("tools/halodb.py", main, d)
+    run("tools/traildb.py", main, d)
     for t in ("partdb", "storysel", "storyinfo", "storymovie", "storypre", "storydemo"):
         run("tools/%s.py" % t, main)
     run("tools/storycity.py", main, os.path.join(d, "carconfig", "ytConfigStory.txt"))
@@ -220,6 +238,7 @@ def gen(arcade, phys):
         run("tools/stage/pack_mini.py", view, "data/minicourse.wpk", "src/minicourse.h")
     if os.path.isdir(os.path.join(d, "effect")):
         run("tools/stage/pack_aura.py", view, "data/aura.wpk")
+        run("tools/stage/pack_stagefx.py", view, "data", "src/stagefxdb.h")  # (the planes, trains, airships and boats going by; data/stagefx/)
     print("  tools/stage/barricades.py main > tools/stage/barricades.txt")
     with open(os.path.join(ROOT, "tools", "stage", "barricades.txt"), "w", encoding="utf-8", newline="\n") as f:
         sh(PY, "tools/stage/barricades.py", main, env=env, stdout=f)
@@ -297,14 +316,14 @@ def pack_tokyo(ctx, tod):
         sky = "sk_sky1 sk_sky2".split()
     igb = lambda n: os.path.join(t, n + ".igb")
     # (the buildings' textures at the arcade's own size, up to 1024: 256 smeared the windows into stripes)
-    args = ["--textures", os.path.join(t, "textures.igb"), "--max-tex-build", "1024", "--place",
+    args = ["--textures", os.path.join(t, "textures.igb"), "--max-tex-build", "1024", "--blocks", "--place",
             os.path.join(a, "stage_common", "gurdrail_%s.igb" % tod), "tools/stage/barricades.txt"]
     args += [igb(n) for n in g] + ["--short"] + [igb(n) for n in s] + ["--long"] + [igb(n) for n in l]
     pack(ctx, out, *args)
     pack(ctx, "data/arrows%s.wpk" % suffix, "--textures", os.path.join(t, "textures.igb"), "--objects",
          os.path.join(a, "coursearrow", "tk_coursearrow_distribution.igb"))
-    pack(ctx, "data/sky%s.wpk" % suffix, "--textures", os.path.join(t, "textures.igb"), "--chunk", "1000000", "--max-tex", "1024", "--dither",
-         *[igb(n) for n in sky])
+    pack(ctx, "data/sky%s.wpk" % suffix, "--textures", os.path.join(t, "textures.igb"), "--chunk", "1000000", "--max-tex", "1024", "--rgba8",
+         *[igb(n) for n in sky])  # (8 bits a channel: 16 bits banded the gradients, their dither showed)
 
 
 def pack_traffic(ctx):
@@ -337,14 +356,32 @@ def copy_runtime(ctx):
     def same(a, b):
         return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
-    shutil.copytree(os.path.join(src, "cutin"), os.path.join(data, "cutin"), dirs_exist_ok=True)
+    def copy_over(a, b):
+        """a plain copy that takes the content only: a dump of read-only files (from a disc, an image, a zip) would otherwise make read-only copies,
+        and the second run of the setup could not write over them (Windows: Permission denied, the 'runtime-files' step stopping)"""
+        if os.path.lexists(b):
+            os.chmod(b, 0o666)
+        shutil.copyfile(a, b)
+        return b
+
+    shutil.copytree(os.path.join(src, "cutin"), os.path.join(data, "cutin"), dirs_exist_ok=True, copy_function=copy_over)
     for f in os.listdir(os.path.join(src, "carconfig")):
         if f.startswith("ytConfig") and f.endswith(".txt"):
             a, b = os.path.join(src, "carconfig", f), os.path.join(data, "carconfig", f)
             if not same(a, b):
-                shutil.copyfile(a, b)
+                copy_over(a, b)
     for sub in ("table", "trail"):
-        shutil.copytree(os.path.join(src, "rtmovie", sub), os.path.join(data, "rtmovie", sub), dirs_exist_ok=True)
+        shutil.copytree(os.path.join(src, "rtmovie", sub), os.path.join(data, "rtmovie", sub), dirs_exist_ok=True, copy_function=copy_over)
+
+
+def copy_wav(a, b):
+    """copy a sound; the dump may already sit in the game folder (its data folder is this one), then a and b are the same file and the copy is skipped
+    (copying a file onto itself stops the setup: 'are the same file', issue 42)"""
+    if os.path.lexists(b):
+        if os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b)):
+            return
+        os.chmod(b, 0o666)
+    shutil.copyfile(a, b)
 
 
 def prepare_sound(ctx):
@@ -353,15 +390,13 @@ def prepare_sound(ctx):
     os.makedirs(os.path.join(out, "engine"), exist_ok=True)
     for f in os.listdir(os.path.join(src, "engine")):
         if f.endswith(".wav"):
-            shutil.copyfile(os.path.join(src, "engine", f), os.path.join(out, "engine", f))
-    race = ("slip wall crash1 crash4 valb1 valb2 valb3 gyap phone2 turbin1 turbin2 turbin3 air1 backfire1 backfire2").split()
-    system = ("cursor select cancel gamestart ti_count ti_count2 turning6 finish1 turning turning2 turning3 start321 start_go finish2 cutin2 "
-              "tuning_bar result2 result_pass approach2 approach3 turning3_cutin door_open door_close engine_start rybal_intro parts_equip tuning "
-              "levelup jack_up jack_down tuning1 tuning2 parts_comp rank win win_bigstar approach5 approach4 approach6 turning5 odo_count").split()
+            copy_wav(os.path.join(src, "engine", f), os.path.join(out, "engine", f))
+    import soundlist  # (the lists: tools/soundlist.py, a quick step of its own: build.py STEP_ONLY)
+    race, system = soundlist.RACE, soundlist.SYSTEM
     for f in race:
-        shutil.copyfile(os.path.join(src, "race_se", f + ".wav"), os.path.join(out, f + ".wav"))
+        copy_wav(os.path.join(src, "race_se", f + ".wav"), os.path.join(out, f + ".wav"))
     for f in system:
-        shutil.copyfile(os.path.join(src, "system_se", f + ".wav"), os.path.join(out, f + ".wav"))
+        copy_wav(os.path.join(src, "system_se", f + ".wav"), os.path.join(out, f + ".wav"))
 
 
 BGM = ("maxi3plus/wm3DX_P_sys_01_ent maxi3plus/wm3DX_P_sys_02_sel maxi3/sys_04 maxi3/sys_05 maxi3plus/wm3DX_P_race_01 maxi3plus/wm3DX_P_race_02 "
@@ -385,7 +420,7 @@ def prepare_bgm(ctx, formats=("m4a", "ogg")):
             if os.path.isfile(dst):
                 continue
             wav = os.path.join(src, f + ".wav")
-            codec = ["-c:a", "aac", "-b:a", "128k", "-f", "ipod"] if fmt == "m4a" else ["-c:a", "libvorbis", "-q:a", "4", "-ar", "44100", "-ac", "2", "-f", "ogg"]
+            codec = ["-c:a", "aac", "-b:a", "128k", "-f", "ipod"] if fmt == "m4a" else vorbis_args(ff) + ["-ar", "44100", "-ac", "2", "-f", "ogg"]
             sh(ff, "-y", "-v", "error", "-i", wav, *codec, dst + ".part")
             os.replace(dst + ".part", dst)
 
@@ -423,7 +458,7 @@ def prepare_movies(ctx, mp4=True, wmv=True):
                 frames = os.path.join(tmp, "f")
                 os.makedirs(frames)
                 ogg = os.path.join(tmp, "a.ogg")
-                sh(ff, "-y", "-v", "error", "-i", wav_p, "-ar", "44100", "-ac", "2", "-c:a", "libvorbis", "-q:a", "4", ogg)
+                sh(ff, "-y", "-v", "error", "-i", wav_p, "-ar", "44100", "-ac", "2", *vorbis_args(ff), ogg)
                 if label:
                     sh(ff, "-y", "-v", "error", "-i", bik_p, "-loop", "1", "-framerate", "30", "-i", os.path.join(d, "sprite", label), "-filter_complex",
                        _movie_label_filter(False).replace("[2:v]", "[1:v]"), "-map", "[v]", "-q:v", quality, "-pix_fmt", "yuvj420p", os.path.join(frames, "%05d.jpg"))
@@ -440,8 +475,12 @@ def steps(ctx):
     for city in ("oosaka", "hakone", "nagoya", "fukuoka"):
         for tod in ("daytime", "night"):
             st.append(("%s-%s" % (city, tod), 1800, py("tools/stage/pack_city.py", d, city, tod, "data")))
-    st += [("lights", 1800, py("tools/stage/pack_lights.py", d, "data")),
-           ("neon", 1800, py("tools/stage/pack_neon.py", d, "data/neon.wpk")),
+    # (the street and building lights of the other cities, lights_<city>.bin, from each city's scene; Hakone has none: without them Osaka, Nagoya and Fukuoka had no street lights)
+    city_lights = (("oosaka", "streetlight_distribution_osaka", "buildinglight_distribution_ok"), ("nagoya", "streetlight_distribution_nk", "buildinglight_distribution_nk"),
+                   ("fukuoka", "streetlight_distribution_fk", "buildinglight_distribution_fk"))
+    st += [("lights", 1800, py("tools/stage/pack_lights.py", d, "data"))]
+    st += [("lights-" + c, 1800, py("tools/stage/pack_lights.py", d, "data", c, "effect/%s.igb" % sf, "effect/%s.igb" % bf)) for c, sf, bf in city_lights]
+    st += [("neon", 1800, py("tools/stage/pack_neon.py", d, "data/neon.wpk")),
            ("cars", 3600, py("tools/stage/pack_cars.py", view, "data/cars"))]
     for a in "abc":
         st.append(("cars-aero-" + a, 3600, py("tools/stage/pack_cars.py", view, "data/cars", "--aero", a)))

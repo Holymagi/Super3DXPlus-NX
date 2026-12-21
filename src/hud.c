@@ -342,7 +342,8 @@ int hud_gl_init(void) {
   return navi_gl_init();
 }
 
-static void color(float r, float g, float b, float a) { glUniform4f(u_color, r, g, b, a); }
+static float key_mul = 1.0f; /* the touch controls' opacity while draw_keys draws them */
+static void color(float r, float g, float b, float a) { glUniform4f(u_color, r, g, b, a * key_mul); }
 /* the sprites' colour, as the arcade's anm records give it: texel * mul + add */
 static void tint(float r, float g, float b, float a) { glUniform4f(u_mul, r, g, b, a); }
 static void tint_add(float r, float g, float b) { glUniform4f(u_add, r, g, b, 0); }
@@ -404,6 +405,9 @@ static unsigned short METER_INDEX[METER_CARS][2][METER_ZONES][METERDB_MAX_PARTS]
 static unsigned *meter_table; /* w, h, file offset per sprite */
 static unsigned meter_sprites;
 static hud_sprite METER[2][METERDB_MAX_PARTS]; /* the dials of the view behind the car, and of the first person view */
+/* how far below its centre each sprite's art ends (its lowest row that is not see-through, in the sprite's px): the pictures have clear margins, and
+ * draw_meters_bottom put the dials' edge, not the art's, at the screen's bottom (the For Racing meter's sat well up, over the car: CENTER TACH) */
+static float METER_BOTTOM[2][METERDB_MAX_PARTS];
 static const meterdb_car *meter_car;
 static int meter_night; /* the zone in use: 2 * the card's meter + night */
 static int meter_style; /* the card's meter (hud_set_meter): 0 Normal, 1 For Racing, 2 SPECIAL */
@@ -453,6 +457,10 @@ void hud_set_car(int pack, int night) {
         METER[v][i].tex = upload(px, w, h);
         METER[v][i].w = (float)w;
         METER[v][i].h = (float)h;
+        int row = (int)h - 1; /* (the lowest row with art in it) */
+        for (int found = 0; row > 0 && !found; row -= !found)
+          for (unsigned x = 0; x < w && !found; ++x) found = px[((size_t)row * w + x) * 4 + 3] > 16;
+        METER_BOTTOM[v][i] = (float)(row + 1) - 0.5f * (float)h;
       }
       free(px);
     }
@@ -556,6 +564,32 @@ static void draw_meters(const car_state *car) {
   glDisableVertexAttribArray(1);
 }
 
+/* The touch HUD's first person view (issue 46): the arcade's first person dials (meterdb's parts_in, its drawMeter places along the
+ * bottom of the screen's middle), across the middle of the screen with their lowest edge at the screen's bottom, whatever height the
+ * player moved the dials to in the other view (those were drawn there, across the road ahead); the dials' size setting still counts */
+static void draw_meters_bottom(const car_state *car) {
+  const int night = meter_night, count = meter_car->n_in[night];
+  const meterdb_part *parts = meter_car->parts_in[night];
+  const float k = HUD_K * UEL_K[HUD_EL_DIALS];
+  float low = -1e9f; /* (the dials' art's lowest edge, in the arcade's px times k: the faces and lamps that do not turn; the needles stay inside them) */
+  for (int i = 0; i < count; ++i)
+    if (METER[1][i].tex && parts[i].input != METER_SPEED && parts[i].input != METER_REV && parts[i].input != METER_BOOST)
+      low = fmaxf(low, (parts[i].y + METER_BOTTOM[1][i]) * k);
+  if (low < -1e8f)
+    for (int i = 0; i < count; ++i) low = fmaxf(low, (parts[i].y + 0.5f * METER[1][i].h) * k); /* (none such: the sprites' edges, as before) */
+  const float dy = 768.0f - 6.0f - low; /* (6 px clear of the edge) */
+  glEnableVertexAttribArray(1);
+  int lamp = car->rev_rate > 0.86f && car->lamp_tick % 5 >= 2;
+  for (int i = 0; i < count; ++i) {
+    const meterdb_part *p = &parts[i];
+    if ((p->input == METER_LAMP_ON && !lamp) || (p->input == METER_LAMP_OFF && lamp)) continue;
+    if (p->add) glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    draw_k(&METER[1][i], 512.0f + (p->x - 320.0f) * k, p->y * k + dy, p->a0 + p->a1 * meter_input(p, car), k);
+    if (p->add) glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  }
+  glDisableVertexAttribArray(1);
+}
+
 /* The arcade's corner shift indicator (cons_g_mission.anm, clShiftConsole::setMission):
  * the car's 4, 5 or 6-speed H-pattern with the current gear as a numbered ball over its
  * knob, red in MT and blue in AT, and the MT/AT tag beside the bottom row. Knob centres
@@ -609,6 +643,7 @@ static short plate_name[5];
 
 void hud_set_card(int title, const short *name) {
   plate_title = title > 0 ? title : TITLE_FIRST;
+  if (getenv("MT3DX_TITLE")) plate_title = atoi(getenv("MT3DX_TITLE")); /* test: the plate shows this title (1781 is the Japan build's 連荘キング) */
   plate_name_n = 0;
   for (int i = 0; name && i < 5 && name[i] >= 0 && name[i] < NAMEDB_N; ++i) plate_name[plate_name_n++] = name[i];
 }
@@ -728,7 +763,7 @@ static int ta_course;
 static float extend_at = -1; /* the race's total when TIME EXTEND popped up, or < 0 */
 
 /* m to the goal (setAnime by its digits): metres up to 999, then km with one decimal,
- * rounded (+50 m) */
+ * rounded (+50 m); 100 km and more with a third digit (the arcade's stop at 99.9) */
 static void draw_till_goal(float remain) {
   ta_blit(SPR_TILL_GOAL, 9, 12);
   int d = (int)remain;
@@ -740,7 +775,16 @@ static void draw_till_goal(float remain) {
     return;
   }
   int u = (d + 50) / 100; /* 100 m */
-  if (u > 999) u = 999;
+  if (u > 9999) u = 9999;
+  if (u > 999) { /* (100 km and more: FREE DRIVE's road, a digit more in the same steps) */
+    ta_blit(SPR_GOAL_DIGIT + u / 1000, 10, 30);
+    ta_blit(SPR_GOAL_DIGIT + u / 100 % 10, 50, 30);
+    ta_blit(SPR_GOAL_DIGIT + u / 10 % 10, 90, 30);
+    ta_blit(SPR_GOAL_DOT, 123, 30);
+    ta_blit(SPR_GOAL_DIGIT + u % 10, 150, 30);
+    ta_blit(SPR_GOAL_KM, 195, 30);
+    return;
+  }
   if (u <= 99) {
     ta_blit(SPR_GOAL_DIGIT + u / 10, 10, 30);
     ta_blit(SPR_GOAL_DOT, 43, 30);
@@ -838,6 +882,7 @@ void hud_time_extend(float total) { extend_at = total; }
  * screen's right edge like the arcade's. ---- */
 static float rec_time, rec_yours; /* s; 0 = none */
 static int vs_n; /* (the versus' other machines: set below, and here only to leave the pill out of a versus) */
+static int free_drive; /* (FREE DRIVE: a versus of one machine, no boxes; its route choice shown all the same, and no pill) */
 
 void hud_set_records(float record, float yours) {
   rec_time = record;
@@ -898,7 +943,7 @@ static void draw_records(int times) {
     draw_record(SPR_REC_TIME, 15, 29, rec_time);
     draw_record(SPR_REC_YOUR, 55, 69, rec_yours);
   }
-  if (!vs_n) blit(SPR_BUYIN, rx(536), ty(130) - PILL_UP); /* ("Refusing challengers" is the single player's: not in a versus, where the others are in the race) */
+  if (!vs_n && !free_drive) blit(SPR_BUYIN, rx(536), ty(130) - PILL_UP); /* ("Refusing challengers" is the single player's: not in a versus, where the others are in the race) */
 }
 
 /* ---- the route map (clMiniMap): data/minimap/SkNavi.igb from above, turned with the car,
@@ -1323,6 +1368,7 @@ static const short VS_BOX_X[CAR_RIVALS] = { 575, 463, 361 };
 static const unsigned char VS_GRADE_UV[5] = { 0x59, 0x58, 0x57, 0x5a, 0x5b };
 static hud_vs_box vs_box[CAR_RIVALS];
 static int vs_n;
+void hud_set_free_drive(int on) { free_drive = on != 0; }
 static int ping_on = 1;
 void hud_set_ping(int on) { ping_on = on != 0; }
 
@@ -1358,7 +1404,7 @@ static void draw_vs_place(const car_race *r) {
 /* a font's glyphs centred (datrums 9) on a template of a frame drawn at (dx, dy) * zoom: cells
  * of `cell` px drawn `out` px, advances half or full */
 static void vs_text(int anim, int frame, int tmpl, int base, const unsigned short *g, const unsigned char *half, int n,
-                    float cell, float out, float adv_half, float adv_full, float dx, float dy, float zoom) {
+                    float cell, float out, float adv_half, float adv_full, float dx, float dy, float zoom, float yoff) {
   float r[4], w = 0;
   if (n <= 0 || !anm_sprite_rect(anim, frame, anm_sprite(tmpl), r)) return;
   for (int i = 0; i < n; ++i) w += half[i] ? adv_half : adv_full;
@@ -1366,7 +1412,7 @@ static void vs_text(int anim, int frame, int tmpl, int base, const unsigned shor
   for (int i = 0; i < n; ++i) {
     int s = anm_sprite(base + g[i]);
     float src[4] = { 0, 0, cell, cell };
-    float dst[4] = { dx + zoom * x, dy + zoom * r[1], dx + zoom * (x + out), dy + zoom * (r[1] + out) };
+    float dst[4] = { dx + zoom * x, dy + zoom * (r[1] + yoff), dx + zoom * (x + out), dy + zoom * (r[1] + yoff + out) };
     if (s >= 0) anm_draw_part(s, src, dst, 1);
     x += half[i] ? adv_half : adv_full;
   }
@@ -1423,12 +1469,27 @@ static void draw_vs_box(int i, float gap) {
     g[len] = (unsigned short)b->name[k];
     half[len++] = NAMEDB_WCHAR[b->name[k]] <= 0x7f;
   }
-  vs_text(a, frame, T_VS_NAME, name_font1() ? PLATE_NAME_GLYPH1 : PLATE_NAME_GLYPH, g, half, len, name_font1() ? 20 : 32, 20, 8, 16, dx, dy, zoom);
+  vs_text(a, frame, T_VS_NAME, name_font1() ? PLATE_NAME_GLYPH1 : PLATE_NAME_GLYPH, g, half, len, name_font1() ? 20 : 32, 20, 8, 16, dx, dy, zoom, 0.0f);
   const unsigned short *tg;
-  len = title_glyphs(b->title > 0 ? b->title : TITLE_FIRST, &tg);
+  len = title_glyphs(getenv("MT3DX_VSBOXTITLE") ? atoi(getenv("MT3DX_VSBOXTITLE")) : b->title > 0 ? b->title : TITLE_FIRST, &tg); /* (test: MT3DX_VSBOXTITLE=<id>: every versus box shows this title) */
   if (len > 32) len = 32;
   for (int k = 0; k < len; ++k) g[k] = tg[k], half[k] = (unsigned char)title_glyph_half(tg[k]);
-  vs_text(a, frame, T_VS_TITLE, PLATE_TITLE_GLYPH, g, half, len, 20, 15, 7, 11, dx, dy, zoom);
+  { /* a two-line title (the English ones' line break, a slash glyph) is two lines, each smaller, one over the other in the title's place, not one long line with the slash in it */
+    int brk = -1;
+    for (int k = 0; k < len && brk < 0; ++k)
+      if (title_glyph_slash(tg[k])) brk = k;
+    if (brk < 0) {
+      vs_text(a, frame, T_VS_TITLE, PLATE_TITLE_GLYPH, g, half, len, 20, 15, 7, 11, dx, dy, zoom, 0.0f);
+    } else {
+      unsigned short g2[32];
+      unsigned char h2[32];
+      int n2 = 0;
+      for (int k = brk + 1; k < len; ++k)
+        if (!title_glyph_slash(tg[k])) g2[n2] = tg[k], h2[n2++] = (unsigned char)title_glyph_half(tg[k]);
+      vs_text(a, frame, T_VS_TITLE, PLATE_TITLE_GLYPH, g, half, brk, 20, 10, 5, 7.5f, dx, dy, zoom, -3.0f);
+      vs_text(a, frame, T_VS_TITLE, PLATE_TITLE_GLYPH, g2, h2, n2, 20, 10, 5, 7.5f, dx, dy, zoom, 7.5f);
+    }
+  }
   /* the player's ping under the advantage (online and LAN: its round trip to the host as its packets carry it): P: 21, green to 75 ms, yellow to 120, orange to 200, red over */
   int ping = ping_on ? net_ping_ms(b->seat) : -1;
   float pr[4];
@@ -1489,7 +1550,10 @@ static void draw_vs_last(const car_state *car, int story) {
   }
   if (last_t0 < 0) last_t0 = (long)car->lamp_tick;
   const int t = (int)((long)car->lamp_tick - last_t0);
-  if (t / 60 != last_alarm) last_alarm = t / 60, snd_menu(SND_TIME_COUNT); /* (ti_count each second) */
+  if (t / 60 != last_alarm) {
+    last_alarm = t / 60, snd_menu(SND_TIME_COUNT); /* (ti_count each second) */
+    if (!story) fprintf(stderr, "versus alarm: tick %u t %d rank %d lead %.0f m\n", car->lamp_tick, t, r->vs_rank, (double)lead);
+  }
   const int m = (int)lead;
   anm_swap sw[2] = { { anm_sprite(first ? T_LAST_SAIGO : T_LAST_TONIKAKU), uv(first ? UV_LAST_CAUGHT : UV_LAST_KEEP) },
                      { anm_sprite(first ? T_LAST_MADE : T_LAST_RIVAL), uv(first ? UV_LAST_TILL : UV_LAST_UNTIL) } };
@@ -1634,9 +1698,32 @@ static void draw_junction(const car_state *car) {
   t += hud_ticks;
   anm_draw_ex(a_sel, f, 1, 0, 0, sw, 4);
 }
+/* the speed camera's flash (clOrvis: a clSpriteAnime of cons_g__flash_orvis.anm, its anime 0x23; clOrvis::awake plays its 20 frames
+ * one an arcade frame): a red veil over the screen and an orange glow from the top, fading; across the whole window */
+static int orvis_ft = -1;
+void hud_orvis_flash(void) { orvis_ft = 0; }
+static void draw_orvis_flash(void) {
+  static int a = -2;
+  if (a == -2) a = anm_find("cons_g__flash_orvis");
+  if (orvis_ft < 0) return;
+  if (orvis_ft == 0) fprintf(stderr, "hud: the speed camera's flash (anim %d, %d frames)\n", a, a >= 0 ? anm_frames(a) : 0);
+  if (a >= 0) {
+    const float sx = (1024.0f + 2.0f * EDGE) / 1024.0f;
+    anm_draw_xy(a, orvis_ft < anm_frames(a) ? orvis_ft : anm_frames(a) - 1, 1, 320.0f * (1.0f - sx), 0, sx, 1, NULL, 0);
+  }
+  static int loop = -1; /* (MT3DX_ORVISTEST=2, a test: frames 0..9 again and again once it has fired) */
+  if (loop < 0) loop = getenv("MT3DX_ORVISTEST") && atoi(getenv("MT3DX_ORVISTEST")) == 2;
+  if ((orvis_ft += hud_ticks) >= 20) orvis_ft = -1;
+  if (loop && orvis_ft >= 10) orvis_ft = 0;
+}
+
 static void draw_vs(const car_state *car) {
   const car_race *r = &car->race;
-  if (!vs_n || (r->play_state != 1 && r->play_state != 2)) return;
+  if (r->play_state != 1 && r->play_state != 2) return;
+  if (!vs_n) {
+    if (free_drive) draw_junction(car);
+    return;
+  }
   el_begin(HUD_EL_RANK);
   draw_vs_place(r);
   el_end();
@@ -1948,6 +2035,15 @@ static void cut_reset(void) {
   cut.flash.anim = cut.serifu.anim = -1;
 }
 
+/* how far up a line's text is drawn: none for one or two rows; one row's pitch for three, a row and a half for four or more, so the
+ * last rows do not hide the road ahead (the port's; the arcade draws every line down from the template's top). The text sprite is
+ * CUT_FULL * (rows - 1) + CUT_CELL high (tools/menupack.py render_lines). */
+static float cut_text_lift(int text) {
+  if (text < 0) return 0.0f;
+  const int rows = ((int)(anm_sprite_height(text) + 0.5f) - CUT_CELL) / CUT_FULL + 1;
+  return rows > 3 ? 1.5f * CUT_FULL : rows > 2 ? (float)CUT_FULL : 0.0f;
+}
+
 static void cut_play(cut_anime *a, int anim, int start, int len) { *a = (cut_anime){ anim, start, len, 0 }; }
 static int cut_bound(const cut_anime *a) { return a->anim >= 0 && a->t >= a->len; }
 static int cut_frame(const cut_anime *a) { return a->start + (a->t < a->len ? a->t : a->len - 1); }
@@ -2025,7 +2121,7 @@ static void draw_cutin(void) {
   /* the line, after the anime as clCutinDisp::draw has its font cluster */
   int w = (int)anm_sprite_width(text) - CUT_CELL;
   anm_swap only[2] = { { t_face, -1 }, { t_text, text } };
-  anm_draw_ex(cut.serifu.anim, f, 1, (float)((CUT_CELL - w) / 2 + (CUT_FULL - CUT_CELL) / 2), CUT_Y, only, 2);
+  anm_draw_ex(cut.serifu.anim, f, 1, (float)((CUT_CELL - w) / 2 + (CUT_FULL - CUT_CELL) / 2), CUT_Y - cut_text_lift(text), only, 2);
 }
 
 /* ---- the story's realtime movies' shows (clEffectTable, src/storydemo.h) ----
@@ -2194,7 +2290,7 @@ void hud_demo_draw(const hud_state *h) {
     anm_draw_ex(k->serifu.anim, f, 1, (float)k->x, (float)k->y, sw, 2);
     int w = (int)anm_sprite_width(text) - CUT_CELL;
     anm_swap only[2] = { { t_face, -1 }, { t_text, text } };
-    anm_draw_ex(k->serifu.anim, f, 1, (float)(k->x + (CUT_CELL - w) / 2 + (CUT_FULL - CUT_CELL) / 2), (float)k->y, only, 2);
+    anm_draw_ex(k->serifu.anim, f, 1, (float)(k->x + (CUT_CELL - w) / 2 + (CUT_FULL - CUT_CELL) / 2), (float)k->y - cut_text_lift(text), only, 2);
   }
 }
 
@@ -2289,12 +2385,14 @@ static void draw_story_cut(void) {
     if (k->flash.anim >= 0) anm_draw_ex(k->flash.anim, cut_frame(&k->flash), 1, (float)k->x, (float)k->y, NULL, 0);
     if (k->serifu.anim < 0) continue;
     const storycut_row *r = &STORYCUT_ROW[k->row];
-    int f = cut_frame(&k->serifu), text = anm_sprite(STORYCUT_TEXT_BASE + r->text);
+    static int test_text = -2; /* test: MT3DX_CUTTEXT=<id> shows tools/storycut_texts.txt's text id for every line */
+    if (test_text == -2) test_text = getenv("MT3DX_CUTTEXT") ? atoi(getenv("MT3DX_CUTTEXT")) : -1;
+    int f = cut_frame(&k->serifu), text = anm_sprite(STORYCUT_TEXT_BASE + (test_text >= 0 ? test_text : r->text));
     anm_swap sw[2] = { { t_face, anm_sprite(STORYCUT_FACE_BASE + r->face) }, { t_text, -1 } };
     anm_draw_ex(k->serifu.anim, f, 1, (float)k->x, (float)k->y, sw, 2);
     int w = (int)anm_sprite_width(text) - CUT_CELL;
     anm_swap only[2] = { { t_face, -1 }, { t_text, text } };
-    anm_draw_ex(k->serifu.anim, f, 1, (float)(k->x + (CUT_CELL - w) / 2 + (CUT_FULL - CUT_CELL) / 2), (float)k->y, only, 2);
+    anm_draw_ex(k->serifu.anim, f, 1, (float)(k->x + (CUT_CELL - w) / 2 + (CUT_FULL - CUT_CELL) / 2), (float)k->y - cut_text_lift(text), only, 2);
   }
 }
 
@@ -2349,7 +2447,7 @@ static void draw_ta(const hud_state *h, const car_state *car, const mat4 *proj) 
   if (!SPR[SPR_TILL_GOAL].tex) return;
   glEnableVertexAttribArray(1);
   (void)proj;
-  if (ten_level < 0 && !vs_n) {
+  if (ten_level < 0 && !vs_n && !free_drive) { /* (FREE DRIVE: no goal or times to show) */
     el_begin(HUD_EL_RANK);
     draw_till_goal(r->remain);
     draw_times(r);
@@ -2365,11 +2463,13 @@ static void draw_ta(const hud_state *h, const car_state *car, const mat4 *proj) 
   if (!ta_story && ta_course >= 0 && ta_course < CAR_COURSES) map_blit(SPR_MAP_NAME + ta_course, 15, 266);
   if (ta_story && r->map_text >= 1 && r->map_text <= 19) map_blit(SPR_MAP_TEXT + r->map_text - 1, 15, 266);
   el_end();
-  el_begin(HUD_EL_TIME);
-  draw_time_left(r->time_left);
-  el_end();
+  if (!free_drive) { /* (FREE DRIVE: no time limit to show) */
+    el_begin(HUD_EL_TIME);
+    draw_time_left(r->time_left);
+    el_end();
+  }
   /* (the arcade's story race has the pill under the rival's box too, and no record times) */
-  if (!ta_story && ten_level < 0) {
+  if (!ta_story && ten_level < 0 && !free_drive) { /* (FREE DRIVE: no records, no pill) */
     el_begin(HUD_EL_RIVAL); /* (the records and the pill under them: the versus' boxes' place) */
     draw_records(1);
     el_end();
@@ -2561,7 +2661,13 @@ static void draw_countdown(const car_state *car) {
 
 /* the race's touch keys (each side's in its own projection, key_ortho); steer the wheel's
  * turn for the bar between the steer keys, all_keys 0 for pause only */
+static void draw_keys_at(const hud_state *h, float steer, int all_keys);
 static void draw_keys(const hud_state *h, float steer, int all_keys) {
+  key_mul = h->key_alpha > 0.05f && h->key_alpha < 1.0f ? h->key_alpha : 1.0f; /* (the TOUCH CONTROLS' BUTTON OPACITY) */
+  draw_keys_at(h, steer, all_keys);
+  key_mul = 1.0f;
+}
+static void draw_keys_at(const hud_state *h, float steer, int all_keys) {
   /* steering (the gyro's: none); each side's keys in its own projection (key_ortho) */
   if (all_keys) {
     rect brake = h->gyro ? G_BRAKE : BRAKE, up = h->gyro ? G_SHIFT_UP : SHIFT_UP, down = h->gyro ? G_SHIFT_DOWN : SHIFT_DOWN;
@@ -2839,9 +2945,13 @@ static void draw_phys(const hud_state *h, const car_state *car, const car_input 
 
 /* the consoles the player can move (hud.h HUD_EL_*); the map, the time and the rank are drawn in draw_ta, the rival's box in draw_vs */
 static void draw_consoles(const hud_state *h, const car_state *car, const mat4 *proj) {
-  el_begin(HUD_EL_DIALS);
-  draw_meters(car);
-  el_end();
+  if (STYLE == HUD_STYLE_TOUCH && (car->view == CAR_VIEW_ROOF || h->center_tach) && meter_car && meter_car->n_in[meter_night] > 0) {
+    draw_meters_bottom(car); /* (issue 46: the first person view's own dials, at the bottom of the screen whatever the dials' place; issue 63: in every view with CENTER TACH) */
+  } else {
+    el_begin(HUD_EL_DIALS);
+    draw_meters(car);
+    el_end();
+  }
   el_begin(HUD_EL_GEAR);
   draw_shifter(car);
   el_end();
@@ -2902,6 +3012,7 @@ void hud_draw(const hud_state *h, const car_state *car, const car_input *in, flo
     tint_add(0, 0, 0);
     glActiveTexture(GL_TEXTURE0);
   }
+  draw_orvis_flash(); /* (clStageMiscObjectManager::draw, before the consoles) */
   if (tex_prog && consoles) draw_consoles(h, car, &proj);
   /* the AT/MT switch (a touch key of the port, not a console: shown while the 10-in-a-row
    * hides the consoles too) shows the gearbox in use with the shifter's own tag */
@@ -2922,7 +3033,8 @@ void hud_draw(const hud_state *h, const car_state *car, const car_input *in, flo
   draw_ten(car);
   if (consoles && ta_story && ten_level < 0) {
     draw_story_info(car);
-    draw_vs_last(car, 1); /* (the last stretch's call in a story race too: issue 11) */
+    if (!vs_n) draw_vs_last(car, 1); /* (the last stretch's call in a story race too, issue 11; a versus uses the story's console and has its own call, in draw_vs: both drew each frame, sharing one
+                                      * timer, so the alarm sounded every frame and "Keep going!" and "Don't get caught!" showed together for every machine not in front) */
   }
   if (consoles) draw_vs(car);
   if (consoles && ten_level < 0) draw_remain_call(car);
@@ -3187,6 +3299,14 @@ void hud_ui_end(void) {
 void hud_ui_rect(float x, float y, float w, float h, float r, float g, float b, float a) {
   ui_color(r, g, b, a);
   ui_quad(x, y, w, h);
+}
+
+void hud_ui_tri(float x0, float y0, float x1, float y1, float x2, float y2, float r, float g, float b, float a) {
+  ui_color(r, g, b, a);
+  if (ui_n == UI_QUADS) ui_flush();
+  float *v = ui_v + ui_n++ * 12; /* (a quad's slot: the triangle, then one of no area) */
+  v[0] = x0, v[1] = y0, v[2] = x1, v[3] = y1, v[4] = x2, v[5] = y2;
+  v[6] = x2, v[7] = y2, v[8] = x2, v[9] = y2, v[10] = x2, v[11] = y2;
 }
 
 void hud_ui_rrect(float x, float y, float w, float h, float radius, float r, float g, float b, float a) {

@@ -217,6 +217,25 @@ const char *bind_name(const bind_slot *s) {
 
 static void path_of(char *out, size_t n, const char *dir) { snprintf(out, n, "%s/bindings", dir); }
 
+/* a pad code as the bindings file has it: a device's buttons 1..64 at BP_W0 + device * 64 + button, as the files before 128 a device
+ * had them (an older build reads them alike); the buttons past 64 at 10000 + device * 1000 + button, a code an older build binds to
+ * nothing */
+#define FILE_DEV 64
+#define FILE_HIGH 10000
+static int file_code(int code) {
+  if (code < BP_W0 || code >= BP_COUNT) return code;
+  const int dev = (code - BP_W0) / BP_PER_DEV, b = (code - BP_W0) % BP_PER_DEV;
+  return b < FILE_DEV ? BP_W0 + dev * FILE_DEV + b : FILE_HIGH + dev * 1000 + b;
+}
+static int code_of_file(int code) {
+  if (code >= FILE_HIGH) {
+    const int dev = (code - FILE_HIGH) / 1000, b = (code - FILE_HIGH) % 1000;
+    return dev < WHEEL_DEVS && b < BP_PER_DEV ? BP_W0 + dev * BP_PER_DEV + b : -1;
+  }
+  if (code >= BP_W0 && code < BP_W0 + WHEEL_DEVS * FILE_DEV) return BP_W0 + (code - BP_W0) / FILE_DEV * BP_PER_DEV + (code - BP_W0) % FILE_DEV;
+  return code < BP_W0 ? code : -1;
+}
+
 void bind_save(const char *dir) {
   if (!dir || !*dir) return;
   char path[1100];
@@ -228,7 +247,7 @@ void bind_save(const char *dir) {
   for (int c = 0; c < BIND_CONTEXTS; ++c)
     for (int a = 0; a < bind_actions(c); ++a)
       for (int s = 0; s < BIND_SLOTS; ++s)
-        if (B[c][a][s].kind != BIND_NONE) fprintf(f, "%d %d %d %d %d\n", c, c == BIND_RACE && a >= BR_RESET_FILE ? a + 1 : a, s, B[c][a][s].kind, B[c][a][s].code);
+        if (B[c][a][s].kind != BIND_NONE) fprintf(f, "%d %d %d %d %d\n", c, c == BIND_RACE && a >= BR_RESET_FILE ? a + 1 : a, s, B[c][a][s].kind, B[c][a][s].kind == BIND_PAD ? file_code(B[c][a][s].code) : B[c][a][s].code);
   fclose(f);
   dirty = 0;
 }
@@ -257,6 +276,7 @@ void bind_load(const char *dir) {
     } else if (sscanf(line, "%d %d %d %d %d", &c, &a, &s, &kind, &code) == 5) {
       if (c == BIND_RACE && a == BR_RESET_FILE) continue; /* (the reset car control is gone) */
       if (c == BIND_RACE && a > BR_RESET_FILE) --a;
+      if (kind == BIND_PAD && (code = code_of_file(code)) < 0) continue; /* (a button this build has no place for) */
       if (c >= 0 && c < BIND_CONTEXTS && a >= 0 && a < bind_actions(c) && s >= 0 && s < BIND_SLOTS && kind == slot_kind(s))
         B[c][a][s] = (bind_slot){ kind, code };
     }

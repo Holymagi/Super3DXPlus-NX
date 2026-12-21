@@ -14,10 +14,12 @@ An unofficial **Nintendo Switch** homebrew port of *Wangan Midnight Maximum Tune
 
 ## Features
 
-- **Native 60 FPS Performance:** Runs at 1080p Docked / 720p Handheld via OpenGL ES 3.2 (`switch-mesa`).
-- **Controller-First Experience:** Full Joy-Con and Pro Controller menu navigation, rebindable buttons/axes, deadzone tuning, and rumble support.
-- **Complete Game Modes:** Story Mode (with Win Streak, Mileage Tally, and Car Aura), 10 Outrun, Time Attack, and LAN/Online Versus.
-- **Automated Build Scripts:** Includes `setup-switch.bat` (Windows) and `setup-switch.sh` (Linux/macOS) to automate physics recompilation (`--phys`), NRO compilation, and ready-to-copy SD card packaging.
+- **Up to Date with Super3DX+ v1.1.2:** Includes oncoming-lane traffic, stage effects (speed cameras, factory smoke, city street lights), tail-lamp trails, Free Drive, Time Attack records, `VS_BUILD 173`, and audio/visual refinements.
+- **Native 60 FPS Performance:** Runs via OpenGL ES (`switch-mesa`) with Switch-tuned performance shims, 8 MB physics stack, and safe Horizon OS DVFS clock boost via `clkrst` (`sys-clk` compatible, restored on exit).
+- **Native Switch Controls & HD Rumble:** Physical Switch button labels (`A`/`B`/`X`/`Y`/`ZL`/`ZR`/`L`/`R`/`+`/`-`), rebindable buttons/axes, capacitive touch menu navigation, and native `libnx` HD Rumble.
+- **Complete Game Modes:** Story Mode (with Win Streak, Mileage Tally, and Car Aura), 10 Outrun, Time Attack, Free Drive, and LAN/Online Versus.
+- **Reuses Existing Desktop Builds & Offers Tool Setup:** Run `./setup.sh` / `setup.bat` once for Linux/Windows/macOS, then run `./setup-switch.sh` / `setup-switch.bat` (pass `-y` / `--yes` to auto-accept prompts). It detects and offers to install missing tools (`.super3dx/venv`, Zig, devkitPro / Switch portlibs), reuses your converted `data/`, builds `super3dx+nx.nro`, and stages `output-switch/`.
+- **Dynamic SD Card Folders:** `super3dx+nx.nro` automatically locates `data/` and `save/` beside itself regardless of folder name (plus scans `sdmc:/switch/*/` as a fallback for emulators like Ryujinx).
 
 ---
 
@@ -42,12 +44,14 @@ An unofficial **Nintendo Switch** homebrew port of *Wangan Midnight Maximum Tune
 ## Building from Source
 
 1. Clone or download this repository.
-2. Run the automated setup script for your OS:
-   - **Windows:** Double-click **`setup-switch.bat`** (or drag & drop your 3DX+ dump folder directly onto the script).
-   - **Linux / macOS:** Run `./setup-switch.sh /path/to/your/3dxplus_dump` in your terminal.
-3. The script will automatically:
-   - Verify your Python and devkitPro installations.
-   - Set up Zig and generate synchronized physics (`phys_rc.c` + `data/phys.img`) via `tools/pipeline.py gen --phys`.
+2. Build the desktop port first (`./setup.sh` on Linux/macOS or `setup.bat` on Windows) — or locate an already-built `Super3DXPlus-Export` / `Super3DXPlus-Japan` folder from another platform.
+3. Run the Switch setup script for your OS:
+   - **Windows:** Double-click **`setup-switch.bat`** (or drag & drop your `Super3DXPlus-Export` build folder onto the script).
+   - **Linux / macOS:** Run `./setup-switch.sh` (or `./setup-switch.sh /path/to/Super3DXPlus-Export`).
+4. The script will automatically:
+   - Reuse the already-converted `data/` from your desktop build (no hour-long re-conversion).
+   - Check for and offer to install any missing tools (local Python `.super3dx/venv`, Zig, and devkitPro / Switch portlibs; pass `-y` / `--yes` to auto-accept).
+   - Verify or regenerate matching C headers + synchronized `data/phys.img` (`gensrc`) if needed.
    - Compile `super3dx+nx.nro` and package everything into `output-switch/`.
 
 > [!WARNING]
@@ -77,6 +81,6 @@ sdmc:/
 ---
 
 ### 📜 Credits & License
-- **Nintendo Switch Port (Super3DXPlus-NX / NSwitch3DX+):** Holymagi
+- **Nintendo Switch Port (Super3DXPlus-NX / NSwitch3DX+):** Holymagi, FuraHan (dedicated Switch frontend, HD Rumble, `clkrst`, v1.1.2 sync, desktop-build-reusing Switch setup)
 - **Upstream Projects (Super3DX+ & Re3DX+):** [smolderyguest](<https://github.com/smolderyguest/Super3DXPlus>), [Allannn-sudo](<https://github.com/Allannn-sudo>), & other contributors — see `NOTICE.md` for full attributions.
 - **License:** Distributed under the **MIT License** — see `LICENSE` for details.

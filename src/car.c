@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "phys/rc_runtime.h"
 
@@ -17,6 +18,7 @@ void f_8983f64(void); /* yt::CSeq::Exec(std::auto_ptr<clGameInput> const&) */
 void f_89a2584(void); /* yt::CElapse::Init */
 void f_89a2548(void); /* yt::CElapse::SetByMul */
 void f_89825a8(void); /* yt::CSeq::GetInfoOtherCarDisp */
+void f_8982630(void); /* yt::CSeq::GetInfoOnComerDisp(int, SInfoOnComerDisp*) */
 void f_89b45d0(void); /* yt::CMachine::GetInfoCarDisp */
 void f_89b410c(void); /* yt::CMachine::GetInfoCarEffect */
 void f_89ce5a4(void); /* yt::CTire::GetForce(yt::STireInput const&) const, for car_phys */
@@ -178,6 +180,7 @@ static struct {
   int view;
   int manual, lever, top_lever; /* lever 0..gears-1, -1 = neutral */
   int traffic_model[CAR_TRAFFIC];
+  int oncomer_model[CAR_ONCOMER]; /* the oncoming lane's cars' models by id (on_oncomer_setup) */
   int has_rival, n_rival;
   int ten_stage, ten_level; /* car_set_ten: the 10-in-a-row's EStage (0: not one) and level */
   int n_ten;
@@ -308,12 +311,65 @@ void f_8992604(void); /* yt::GetBattleRaceField(ERamp) */
 static void lx_reset(void); /* (below: the measuring of the arcade's latency compensation) */
 static void rx_reset(void);
 static void sp_reset(void);
+/* The pilot drives while a versus race is paused (the others race on: the arcade's CMcPilot steers and the speed the car had is held, until the pause is left) */
+static int AUTOP;
+static float AUTOP_V;
+static float autop_speed; /* (car_update's last speed, m/s) */
+void car_autopilot(int on) {
+  if (on && !AUTOP) AUTOP_V = fmaxf(autop_speed, 15.0f), fprintf(stderr, "versus: paused, the pilot drives at %.0f km/h\n", (double)AUTOP_V * 3.6);
+  if (!on && AUTOP) fprintf(stderr, "versus: the pause is left, the car is back in hand at %.0f km/h\n", (double)autop_speed * 3.6);
+  AUTOP = on != 0;
+}
+/* A versus' other cars' crashes: their packets carry no hit, so a car whose speed stays 8 m/s or more under what it was (the highest of 12 steps before the last 8) is a crash for
+ * the sound (a traffic car beside you, a wall; the arcade plays it for every car near you). A stall of the packets (a few steps of no motion, then a jump) is not one: the last 8 steps
+ * must all be slow. Once a second at most each. */
+static struct { float pos[3]; float spd[20]; int n, cool; } RH[CAR_RIVALS];
+static void rival_impacts(car_state *c) {
+  for (int k = 0; k < CAR_RIVALS; ++k) {
+    c->rival_impact[k] = 0.0f;
+    if (!P.vs_race || !c->rival_shown[k]) {
+      RH[k].n = 0;
+      continue;
+    }
+    const float *b = c->rival_body[k] + 12;
+    float spd = 0.0f;
+    if (RH[k].n > 0) {
+      const float dx = b[0] - RH[k].pos[0], dy = b[1] - RH[k].pos[1], dz = b[2] - RH[k].pos[2];
+      spd = sqrtf(dx * dx + dy * dy + dz * dz) * 6.0f; /* (units of 0.1 m a step) */
+      if (spd > 150.0f) RH[k].n = 0, spd = 0.0f; /* (a warp, not a drive) */
+    }
+    memcpy(RH[k].pos, b, sizeof RH[k].pos);
+    if (RH[k].cool > 0) --RH[k].cool;
+    if (RH[k].n == 0) {
+      RH[k].n = 1;
+      continue;
+    }
+    if (RH[k].n < 20) {
+      RH[k].spd[RH[k].n++ - 1] = spd;
+      continue;
+    }
+    for (int i = 0; i < 18; ++i) RH[k].spd[i] = RH[k].spd[i + 1];
+    RH[k].spd[18] = spd;
+    float top = 0.0f, recent = 0.0f;
+    for (int i = 0; i < 11; ++i) top = fmaxf(top, RH[k].spd[i]);
+    for (int i = 11; i < 19; ++i) recent = fmaxf(recent, RH[k].spd[i]);
+    if (top - recent >= 8.0f && RH[k].cool == 0) {
+      c->rival_impact[k] = top - recent;
+      RH[k].cool = 90;
+      fprintf(stderr, "versus: car %d lost %.1f m/s (%.0f to %.0f km/h): a crash, for the sound, race time %.2f\n", k, (double)(top - recent), (double)(top * 3.6f), (double)(recent * 3.6f), (double)c->race.total);
+    }
+  }
+}
+static float vs_time_km; /* this race's km if it is a versus (the time it starts with, first_frame) */
+static int timer_off;     /* car_set_timer_off */
+void car_set_timer_off(int off) { timer_off = off != 0; }
+int car_timer_off(void) { return timer_off; }
 static unsigned link_gone;
 static uint32_t gone_cnt[CAR_LINK_MACHINES];
 void car_set_versus(int pcb, const car_link_car *others, int n, int ramp, float km, unsigned seed, const car_link_io *io) {
   link_gone = 0;
   lx_reset();
-  P.vs_on = n > 0 && io;
+  P.vs_on = io != NULL; /* (n 0: FREE DRIVE, a versus of this machine alone: the arcade's CSeq runs its traffic and junction votes for one) */
   P.vs_pcb = pcb;
   P.vs_n = n < 0 ? 0 : n > CAR_LINK_MACHINES - 1 ? CAR_LINK_MACHINES - 1 : n;
   for (int i = 0; i < P.vs_n; ++i) P.vs[i] = others[i];
@@ -333,6 +389,15 @@ static void link_gone_step(void);
 static void link_receive(void) {
   if (P.vs_io.receive) P.vs_io.receive(P.vs_io.ctx);
   link_gone_step();
+}
+
+/* FREE DRIVE: the goal moved to km ahead of the car, mid-race (CTimeKeeper's last checkpoint, which the race's distance to go and its goal
+ * check read: Get2DInfoRace's remain is it less CMachine +0x970) */
+void car_goal_ahead(float km) {
+  uint32_t tk = M32(TIME_KEEPER_PTR), m = M32(MACHINE_PTR);
+  if (!tk || !m || (int32_t)M32(tk + TK_COUNT) < 1) return;
+  WF(M32(tk + TK_ODO) + 4u * (M32(tk + TK_COUNT) - 1u), MF(m + 0x970u) + km * 1000000.0f);
+  fprintf(stderr, "free drive: the goal now %.0f km ahead\n", (double)km);
 }
 
 void car_link_drop(int pcb) {
@@ -396,7 +461,7 @@ static void lx_reset(void) {
  * counter less the packet's: the clocks are locked to the host's, so that is the delay), from the packet as it came (rc_link_rx), not by Compensate's
  * own estimate of the delay (half the round trip from acks, which measured 1.5 m out at 70 m/s where this is 4 cm out). The velocity and acceleration
  * stay the packet's: the hit uses them. */
-static int lx_ovr_n;
+static int lx_ovr_n, lx_skipped; /* (the packets Compensate was left to: too old, or from too far ahead) */
 /* the other cars' angles (CEuler: three 16-bit angles, 65536 to a turn): their rate per frame from the packets (sp_look), and the prediction of the turn by the
  * packet's age (lx_override); MT3DX_ANG=0 turns the prediction off */
 #define AN_RATE_MAX 4096.0f /* 22 degrees a frame */
@@ -527,11 +592,45 @@ static void lx_override(void) {
     if (pcb < 0 || pcb >= CAR_LINK_MACHINES || !VA(e + 0x290)[0]) continue;
     uint32_t rp = rc_link_rx + LINK_BUF * (uint32_t)pcb, count = M32(rp + LX_COUNT);
     float t = (float)(int32_t)(ncnt - count) * (1.0f / 60.0f);
-    if (!count || t < 0.0f || t > 0.5f) continue;
+    /* a packet from a machine whose frame counter is ahead of this one's (the clocks are only held to within a few frames of the host's, so two clients differ by that
+     * and a jittery link swings it) has a negative age: its car is put back along its velocity, not left to Compensate's own estimate, which is metres out (a rival
+     * that jumped back and forth, 4-way versus). MT3DX_NEGAGE=0 restores the old skip, for a comparison */
+    static int neg_ok = -1;
+    if (neg_ok < 0) neg_ok = getenv("MT3DX_NEGAGE") ? atoi(getenv("MT3DX_NEGAGE")) != 0 : 1;
+    /* (up to a second old: past half a second Compensate was left to, and its car stood still then jumped a dozen metres when the packets came back after a stall) */
+    if (!count || t > 1.0f || t < (neg_ok ? -0.25f : 0.0f)) {
+      lx_skipped++;
+      continue;
+    }
     if (lx_ovr_n < 3 || (lx_ovr_n % 600) == 0) NETLOG("versus predict: override pcb %d count %u ncnt %u age %.1f ms: Compensate left %.0f %.0f %.0f, packet %.0f %.0f %.0f, vel %.0f %.0f %.0f\n", pcb, count, ncnt, (double)t * 1000.0, (double)MF(e + LX_POS), (double)MF(e + LX_POS + 4), (double)MF(e + LX_POS + 8), (double)MF(rp + LX_POS), (double)MF(rp + LX_POS + 4), (double)MF(rp + LX_POS + 8), (double)MF(rp + LX_VEL), (double)MF(rp + LX_VEL + 4), (double)MF(rp + LX_VEL + 8));
     lx_ovr_n++;
-    for (int j = 0; j < 3; ++j) WF(e + LX_POS + 4u * (uint32_t)j, MF(rp + LX_POS + 4u * (uint32_t)j) + (MF(rp + LX_VEL + 4u * (uint32_t)j) + 0.5f * MF(rp + LX_ACC + 4u * (uint32_t)j) * t) * t);
-    WF(e + 0x240u, MF(rp + 0x240u) + MF(rp + 0x244u) * t); /* (the odometer: the speed times it) */
+    { /* the position; a new packet after a gap (a stall, a lost run of them) puts the car where it really is, metres from where the last ones had it going: that is shown
+       * as a car that jumps and comes back. So the position goes on from last step's, by the packet's velocity, and is drawn toward the packet's prediction by a fifth of what
+       * is between them each step (a jump of a metre is gone in about a tenth of a second; past SM_SNAP, or a step that is not the next one, it is a teleport and not smoothed).
+       * MT3DX_SMOOTH=0 turns it off, for a comparison. */
+      static float sm_out[CAR_LINK_MACHINES][3];
+      static uint32_t sm_cnt[CAR_LINK_MACHINES];
+      static int sm_on = -1;
+      if (sm_on < 0) sm_on = getenv("MT3DX_SMOOTH") ? atoi(getenv("MT3DX_SMOOTH")) != 0 : 1;
+      float raw[3], out[3], err2 = 0.0f;
+      const int next = sm_on && sm_cnt[pcb] == ncnt - 1u;
+      for (int j = 0; j < 3; ++j) {
+        const float v = MF(rp + LX_VEL + 4u * (uint32_t)j);
+        const float ta = t > 0.25f ? 0.25f : t; /* (the acceleration is carried on for a quarter of a second at most: a stale packet's would run away) */
+        raw[j] = MF(rp + LX_POS + 4u * (uint32_t)j) + v * t + MF(rp + LX_ACC + 4u * (uint32_t)j) * (0.5f * ta * ta + ta * (t - ta));
+        const float cont = sm_out[pcb][j] + v * (1.0f / 60.0f); /* (where it would be had last step's gone on) */
+        out[j] = next ? cont + 0.2f * (raw[j] - cont) : raw[j];
+        err2 += (raw[j] - cont) * (raw[j] - cont);
+      }
+      const int snap = !next || err2 > 6000.0f * 6000.0f; /* (6 m) */
+      for (int j = 0; j < 3; ++j) {
+        if (snap) out[j] = raw[j];
+        sm_out[pcb][j] = out[j];
+        WF(e + LX_POS + 4u * (uint32_t)j, out[j]);
+      }
+      sm_cnt[pcb] = ncnt;
+    }
+    WF(e + 0x240u,MF(rp + 0x240u) + MF(rp + 0x244u) * t); /* (the odometer: the speed times it) */
     rx_apply(pcb, e, rp, count, ncnt);
     if (an_on && an_ok[pcb]) { /* the angles turned on by the packet's age at the rate they were turning */
       float age = (float)(int32_t)(ncnt - count);
@@ -558,7 +657,7 @@ static void lx_record(void) {
     uint32_t rp = rc_link_rx + LINK_BUF * (uint32_t)pcb;
     uint32_t count = M32(rp + LX_COUNT);
     float t = (float)(int32_t)(ncnt - count) * (1.0f / 60.0f);
-    if (t < 0.0f || t > 1.0f) {
+    if (t < -0.25f || t > 1.0f) {
       lx_dbg_skip[i]++;
       continue;
     }
@@ -573,6 +672,8 @@ static void lx_record(void) {
   }
   if (++lx_frames < 120) return;
   lx_frames = 0;
+  if (lx_skipped) NETLOG("versus predict: %d machine-steps left to Compensate's own estimate (age under -0.25 s or over 1 s, or negative with MT3DX_NEGAGE=0) in the last 2 s\n", lx_skipped);
+  lx_skipped = 0;
   for (int k = 0; k < CAR_LINK_MACHINES; ++k) {
     if (!lx_err[k].n) continue;
     double n = (double)lx_err[k].n;
@@ -702,13 +803,125 @@ static int on_other_setup(uint32_t slot, uint32_t type) {
   return 1;
 }
 
+/* clCarDispManager::setupOnComerCar(id, ECarType): a car comes into the oncoming lane (yt::COnComerManager::Drive, which does not look at the answer).
+ * Its model as the arcade picks it: 0x2c the KZH100G, 0x2d the truck, 0x2a the RC2, the rest the NZE121 (0x8950184; clOnComerCarManager's models in
+ * that order, data/othercar/LOD_*, the traffic's own) */
+/* the oncoming cars' headlights (nsCarDispManager::clOnComerCarManager::update 0x89778d0, setupOnComerCar 0x8950184): set up at size 0, they
+ * grow 3.2 / 8 a frame for 8 frames, then follow the player's distance: d / 600 kept to 1 .. 3.2 */
+static struct { int state, count; float s; } ONC_LAMP[CAR_ONCOMER];
+
+static int on_oncomer_setup(uint32_t id, uint32_t type) {
+  if (id < CAR_ONCOMER) {
+    P.oncomer_model[id] = type == 0x2cu ? CAR_TRAFFIC_KZH100G : type == 0x2du ? CAR_TRAFFIC_TRUCK : type == 0x2au ? CAR_TRAFFIC_RC2 : CAR_TRAFFIC_NZE121;
+    ONC_LAMP[id].state = ONC_LAMP[id].count = 0, ONC_LAMP[id].s = 0.0f;
+  }
+  return 1;
+}
+
+static float oncomer_lamp(uint32_t id, float dist) {
+  const float MAX = 3.2f;
+  if (ONC_LAMP[id].state == 0) {
+    ONC_LAMP[id].s += MAX / 8.0f;
+    if (ONC_LAMP[id].s > MAX) ONC_LAMP[id].s = MAX;
+    if (++ONC_LAMP[id].count >= 8) ONC_LAMP[id].s = MAX, ONC_LAMP[id].state = 1;
+  } else {
+    const float s = dist / 600.0f;
+    ONC_LAMP[id].s = s > MAX ? MAX : s < 1.0f ? 1.0f : s;
+  }
+  return ONC_LAMP[id].s;
+}
+
 static void first_frame(car_state *c);
 static int phys_have; /* read_phys has a last frame's velocity to work from */
+
+/* The gear the player was in when a race that is running went back to a countdown (a cutscene of a story or 10-in-a-row race that ends in a rolling start again: the arcade's
+ * transmission goes back to SetFirst's gear, 2nd, and the driver's gear was lost: 4th became 2nd after the scene, issue 41). Kept from the last running step and put back in
+ * the engine (and the manual's lever) for as long as the countdown runs. */
+static struct { int running, keep, active, orig, forced; float spd; } GK; /* (spd: the speed of the last running step; orig: the engine's own gear when the keeping began, forced: it has been written over) */
+/* A story select's second race starts as a new race after its movie (car_start twice), but the driver is still the one who was in the first race's gear (issue 41,
+ * chapter 15: 4th before the scene, 2nd after): the gear the first race ended in, held through the second one's countdown like GK's. 0 none. */
+static int CARRY, CARRY_LIVE; /* (live: a race has started since it was kept: the first one's last steps do not use it up) */
+void car_carry_gear(int on) { CARRY = on && GK.keep >= 1 ? GK.keep : 0; }
+
+/* The black box (always on, a few lines at most): a race step where the car turns more than 3.4 degrees in one step (200 degrees a second) or the eye moves by more than 0.3 m
+ * against the car writes the 45 steps before it and the 45 after to the log, as "bb" lines (the car's place, heading, speed, the steering as read and as given, the eye,
+ * the nearest traffic car, the wall, the slip), to see what was behind a sudden swing of the view (the car, the camera or the traffic). At most 6 times a race. */
+typedef struct { float t, pos[3], yaw, spd, st_in, st, eye[3], raw[3], fx[4], dtraf, wall, slip, ang; int ps; } bb_rec;
+static float RAWCAM[3]; /* the arcade's camera place of this frame before the shake filter (the world's) */
+static struct { int n, post, quiet, dumps, head, count, view; float rel[3], yaw, ang; bb_rec r[45]; } BB;
+
+static void bb_line(const char *tag, int k) {
+  const bb_rec *e = &BB.r[k];
+  fprintf(stderr, "bb%s t=%.2f pos=%.1f,%.1f,%.1f yaw=%.3f spd=%.1f in=%.2f st=%.2f eye=%.1f,%.1f,%.1f raw=%.1f,%.1f,%.1f fx=%.2f,%.2f,%.2f,%.2f traf=%.1f wall=%.2f slip=%.3f ang=%.2f ps=%d\n", tag, (double)e->t, (double)e->pos[0], (double)e->pos[1],
+          (double)e->pos[2], (double)e->yaw, (double)e->spd, (double)e->st_in, (double)e->st, (double)e->eye[0], (double)e->eye[1], (double)e->eye[2], (double)e->raw[0], (double)e->raw[1], (double)e->raw[2], (double)e->fx[0], (double)e->fx[1], (double)e->fx[2], (double)e->fx[3], (double)e->dtraf, (double)e->wall,
+          (double)e->slip, (double)e->ang, e->ps);
+}
+
+static void bb_step(const car_state *c) {
+  if (c->race.play_state != 2 || c->race.countdown > 0.0f) {
+    BB.n = 0;
+    return;
+  }
+  float dtraf = 1e9f;
+  for (int i = 0; i < c->n_traffic && i < CAR_TRAFFIC; ++i) {
+    float dx = c->traffic[i].body[12] - c->pos[0], dy = c->traffic[i].body[13] - c->pos[1], dz = c->traffic[i].body[14] - c->pos[2];
+    float d = sqrtf(dx * dx + dy * dy + dz * dz);
+    if (d < dtraf) dtraf = d;
+  }
+  float rel[3], dyaw = c->yaw - BB.yaw;
+  for (int k = 0; k < 3; ++k) rel[k] = c->cam_pos[k] - c->pos[k];
+  while (dyaw > 3.14159265f) dyaw -= 6.2831853f;
+  while (dyaw < -3.14159265f) dyaw += 6.2831853f;
+  const int warm = BB.n++ > 30 && c->view == BB.view; /* (a change of view is a cut, not a jump) */
+  BB.view = c->view;
+  float jump = sqrtf((rel[0] - BB.rel[0]) * (rel[0] - BB.rel[0]) + (rel[1] - BB.rel[1]) * (rel[1] - BB.rel[1]) + (rel[2] - BB.rel[2]) * (rel[2] - BB.rel[2]));
+  /* the view's direction against the car's body (degrees): a steady one is a rigid view */
+  float ang;
+  {
+    const float *V = c->cam_view, *B = c->body;
+    float dot = -(V[2] * B[8] + V[6] * B[9] + V[10] * B[10]);
+    ang = acosf(fminf(1.0f, fmaxf(-1.0f, dot))) * 57.29578f;
+  }
+  const float dang = ang - BB.ang;
+  BB.ang = ang;
+  BB.yaw = c->yaw;
+  memcpy(BB.rel, rel, sizeof rel);
+  bb_rec *e = &BB.r[BB.head];
+  e->t = c->race.total;
+  memcpy(e->pos, c->pos, sizeof e->pos);
+  e->yaw = c->yaw, e->spd = c->speed * 3.6f, e->st_in = c->steer_in, e->st = c->steer;
+  memcpy(e->eye, c->cam_pos, sizeof e->eye);
+  memcpy(e->raw, RAWCAM, sizeof e->raw);
+  memcpy(e->fx, c->camfx, sizeof e->fx);
+  e->ang = ang;
+  e->dtraf = dtraf > 1e8f ? -1.0f : dtraf, e->wall = c->wall_hit, e->slip = c->phys.slip_body, e->ps = c->race.play_state;
+  BB.head = (BB.head + 1) % 45;
+  if (BB.count < 45) ++BB.count;
+  if (BB.post > 0) {
+    bb_line("+", (BB.head + 44) % 45);
+    if (--BB.post == 0) BB.quiet = 120;
+    return;
+  }
+  if (BB.quiet > 0) --BB.quiet;
+  if (!warm || BB.quiet > 0 || BB.dumps >= 6) return;
+  if (fabsf(dyaw) > 0.06f || jump > 3.0f || (fabsf(dang) > 0.6f && !BB.post) || (getenv("MT3DX_BBTEST") && BB.n == atoi(getenv("MT3DX_BBTEST")))) { /* (MT3DX_BBTEST=<n>: a trigger at the race's n-th step, to see the lines) */
+    ++BB.dumps;
+    fprintf(stderr, "bb: trigger %d: the car turned %.1f degrees in a step, the eye moved %.2f against the car (%s view)\n", BB.dumps, (double)(dyaw * 57.29578f), (double)jump,
+            c->view == CAR_VIEW_ROOF ? "roof" : "other");
+    for (int k = 0; k < BB.count; ++k) bb_line("-", (BB.head + 45 - BB.count + k) % 45);
+    BB.post = 45;
+  }
+}
 
 int car_start(car_state *c, int course, int manual, const car_spec *spec) {
   /* a fresh arcade memory image per race, like a fresh boot of CSeq::Init */
   P.ready = 0;
   phys_have = 0;
+  memset(&GK, 0, sizeof GK);
+  memset(&BB, 0, sizeof BB);
+  memset(&RH, 0, sizeof RH);
+  CARRY_LIVE = CARRY != 0;
+  if (CARRY) GK.keep = CARRY, GK.active = 1;
   if (course < 0|| course >= CAR_COURSES || rc_load_image(P.image) != 0) return -1;
   P.course = course;
   P.manual = manual != 0;
@@ -722,6 +935,7 @@ int car_start(car_state *c, int course, int manual, const car_spec *spec) {
     if (P.ten[i].character >= 0 && P.ten[i].character < 32) W32(RCA(9778fc0) + 4u * (uint32_t)P.ten[i].character, P.ten[i].type);
   rc_on_hook = on_hook;
   rc_on_other_setup = on_other_setup;
+  rc_on_oncomer_setup = on_oncomer_setup;
   /* a time attack with the traffic on, as with the arcade's hidden button held at the course select */
   uint32_t cfg = rc_alloc(0x200);
   W32(cfg + CFG_CAR, P.spec.type);
@@ -758,6 +972,7 @@ int car_start(car_state *c, int course, int manual, const car_spec *spec) {
     uint32_t field = rc_alloc(0x40);
     call(f_899b378, 4, field, STORY_CONFIG, 0u, (uint32_t)P.rival[0].series);
     for (int i = 0; i < 6; ++i) W32(cfg + RACE_FIELD + 4 * i, M32(field + 4 * i));
+    if (getenv("MT3DX_STORY_KM")) WF(cfg + CFG_GOAL, MF(cfg + CFG_DIST) + 1000000.0f * (float)atof(getenv("MT3DX_STORY_KM"))); /* test: a story race of this many km */
     fprintf(stderr, "story series %d (loop %d, lost %d): stage %u area %u dist %.0f goal %.0f\n", P.rival[0].series,
             P.rival[0].level, P.rival[0].losses, M32(cfg + CFG_STAGE),
             M32(cfg + CFG_AREA), MF(cfg + CFG_DIST), MF(cfg + CFG_GOAL));
@@ -766,7 +981,7 @@ int car_start(car_state *c, int course, int manual, const car_spec *spec) {
   rc_on_link_receive = rc_on_link_send = NULL;
   if (P.vs_on) { /* a versus (clRaceThread::initJoin) */
     W32(cfg + CFG_MODE, MODE_BATTLE);
-    W32(cfg + CFG_TA_TRAFFIC, 0u);
+    W32(cfg + CFG_TA_TRAFFIC, 0u); /* (the battle mode's traffic is its own: GetpOtherDisposalConfig's by the cars' power and handling) */
     uint32_t field = rc_alloc(0x40), eramp = M32(M32(JOIN_RAMPS + 4u * (uint32_t)P.vs_ramp) + 8);
     call(f_8992604, 2, field, eramp);
     for (int i = 0; i < 6; ++i) W32(cfg + RACE_FIELD + 4 * i, M32(field + 4 * i));
@@ -792,8 +1007,8 @@ int car_start(car_state *c, int course, int manual, const car_spec *spec) {
     rc_link_rx = rc_alloc(LINK_BUF * CAR_LINK_MACHINES);
     rc_on_link_receive = link_receive;
     rc_on_link_send = link_send;
-    fprintf(stderr, "versus pcb %d place %d others %d ramp %d (ERamp %u): stage %u area %u dist %.0f goal %.0f\n", P.vs_pcb, place,
-            P.vs_n, P.vs_ramp, eramp, M32(cfg + CFG_STAGE), M32(cfg + CFG_AREA), MF(cfg + CFG_DIST), MF(cfg + CFG_GOAL));
+    fprintf(stderr, "versus pcb %d place %d others %d ramp %d (ERamp %u): stage %u area %u dist %.0f goal %.0f, power %d handling %d\n", P.vs_pcb, place,
+            P.vs_n, P.vs_ramp, eramp, M32(cfg + CFG_STAGE), M32(cfg + CFG_AREA), MF(cfg + CFG_DIST), MF(cfg + CFG_GOAL), P.spec.power, P.spec.handling);
   }
   if (P.ten_stage) { /* the 10-in-a-row (clRaceThread::initTen): its level and course's start */
     W32(cfg + CFG_MODE, MODE_TEN_FIGHT);
@@ -807,6 +1022,7 @@ int car_start(car_state *c, int course, int manual, const car_spec *spec) {
   }
   call(f_89878c4, 1, cfg);
   P.vs_race = P.vs_on ? P.vs_n : 0;
+  vs_time_km = P.vs_on ? P.vs_km : 0.0f;
   P.vs_on = 0; /* car_set_versus is for this race only */
   call(f_89a2584, 1, fbits(1.0f / 60.0f));
   call(f_89a2548, 1, fbits(1.0f));
@@ -877,6 +1093,27 @@ static void read_se(car_se *s) {
   s->valb = M8(se + 0xa8) != 0, s->valb_vol = MF(se + 0xac);
   s->backfire = M8(se + 0xb0) != 0, s->backfire_vol = MF(se + 0xb4), s->backfire_hz = (float)(int32_t)M32(se + 0xb8);
   s->gyap = M8(se + 0xbc) != 0, s->gyap_vol = MF(se + 0xc0), s->gyap_hz = (float)(int32_t)M32(se + 0xc4);
+  s->rev = M8(se + 0x1d) != 0, s->rev_vol = MF(se + 0x84);
+  s->brake_vol = MF(se + 0x88), s->brake_hz = (float)(int32_t)M32(se + 0x8c);
+  static const uint32_t HIT[4] = { 0xc8, 0xd8, 0xe4, 0xf0 };
+  for (int k = 0; k < 4; ++k)
+    s->hit[k] = M8(se + HIT[k]) != 0, s->hit_vol[k] = MF(se + HIT[k] + 4), s->hit_hz[k] = (float)(int32_t)M32(se + HIT[k] + 8);
+  s->hit_kind = (int)M32(se + 0xd4);
+  /* the tyres' squeal and the wall's scrape as Mc_Req hands them on (SNDVolumeSlip +0x90 / SNDFrequencySlip +0x94, SNDVolumeWall +0x98 /
+   * SNDFrequencyWall +0x9c) */
+  s->slip_vol = MF(se + 0x90), s->slip_hz = (float)(int32_t)M32(se + 0x94);
+  s->wall_vol = MF(se + 0x98), s->wall_hz = (float)(int32_t)M32(se + 0x9c);
+  /* which turbine and brake loops the car has: CSeq::Init's call of yt::CSE::Mc_Load (0x898ed34, a stub here) with the race setting's
+   * (*0x9813968) +8 and +0xc, each at least 4 unless its +0x19 is set; nsAudio::clAudio::initializeLoop takes the turbine from its table
+   * 0x931dcc8 (0..3 turbin1, 4..6 turbin2, 7..10 turbin3) and the brake from 0x931dde0 (0..8 brake1, 9..10 brake2), 11 and over as 10 */
+  s->loop_b = s->loop_c = -1;
+  const uint32_t rs = M32(0x9813968u);
+  if (rs) {
+    int b = (int32_t)M32(rs + 8), c = (int32_t)M32(rs + 0xc);
+    if (!M8(rs + 0x19)) b = b > 3 ? b : 4, c = c > 3 ? c : 4;
+    s->loop_b = b < 0 ? 0 : b > 10 ? 10 : b;
+    s->loop_c = c < 0 ? 0 : c > 10 ? 10 : c;
+  }
 }
 
 static void read_body(car_state *c) {
@@ -914,7 +1151,9 @@ static struct {
 } SK;
 
 void car_shake(int tenths) { shake_tenths = tenths < 0 ? 0 : tenths > 10 ? 10 : tenths; }
-static int shake_slow;
+static int shake_slow, slow_rej, slow_warm, far_n, init_n, init_wait; /* (init_wait: the steps the arcade's camera has gone on moving since the cut, see shake_filter) */
+static float init_off[12][3], init_ax[12][3][3]; /* the samples a first-person lock's rest place is made of (the median of 12) */
+#define FAR_CUT 180 /* steps a far camera stays far before it is taken for a cut (3 s) */ /* (the first-person lock: samples left out in a row, and steps since its rest place was set) */
 void car_shake_slow(int on) { shake_slow = on; } /* (smooth motion's first-person view: the camera's offset and axes follow over about half a second, not a sixth) */
 
 /* the frame the filter works in (rows: its three axes in the world): the car's turn about the up axis, so a corner is not a shake; or, for smooth motion's first-person view,
@@ -927,8 +1166,10 @@ static void shake_from(const float in[3], float out[3]) {
   for (int k = 0; k < 3; ++k) out[k] = SF[0][k] * in[0] + SF[1][k] * in[1] + SF[2][k] * in[2];
 }
 
+#define SHAKE_PASS 3.0f /* (units: about 40 cm) */
+#define SHAKE_STOP 7.0f
 static void shake_filter(car_state *c) {
-  if (shake_tenths >= 10) {
+  if ((shake_tenths >= 10 && !shake_slow) || M32(STATE) >= 4) { /* (and no smoothing once the race is over, play states 4 and up: the finish's cameras are the arcade's own moves around the car, and a filter that follows it a fifth of a second late only makes it wobble; issue 41) */
     SK.on = 0;
     return;
   }
@@ -954,12 +1195,99 @@ static void shake_filter(car_state *c) {
   (void)len;
   /* (a cut, a new view, the first frame: no smoothing across it. A cut is metres: the road's jolts move the roof view's eye a metre or more in a few steps, and a limit
    * relative to the offset (about 3 units) made the filter give up exactly there) */
-  if (!SK.on || SK.view != P.view || d > 40.0f * 40.0f || fwd < 0.95f) {
-    SK.on = 1, SK.view = P.view;
-    memcpy(SK.off, off, sizeof off), memcpy(SK.ax, ax, sizeof ax);
+  /* (and only a sample that stays that far is a cut: at 310 km/h the roof camera's samples jump 2 to 4 m fore and aft for a step or two on a steady road, which the black box
+   * showed; each was taken for a cut and the eye went there, and then slid back for seconds. A few steps of far samples are left out, and the eye stays where it was.) */
+  const int far = d > 40.0f * 40.0f || fwd < 0.95f;
+  { /* test: MT3DX_SKLOG=1 logs the first-person lock's state every 6th step: where the arcade's camera is against the car (off), the lock's rest place, the roll of the view against the rest's */
+    static int lg = -2, n;
+    if (lg == -2) lg = getenv("MT3DX_SKLOG") != NULL;
+    if (lg && shake_slow && ++n % 6 == 0) {
+      float roll = ax[0][0] * SK.ax[0][0] + ax[0][1] * SK.ax[0][1] + ax[0][2] * SK.ax[0][2];
+      fprintf(stderr, "sk: n %d on %d init_n %d wait %d far_n %d rej %d warm %d off %.1f %.1f %.1f rest %.1f %.1f %.1f d %.1f fwd %.4f rollcos %.4f state %d cd %.2f\n", n, SK.on, init_n, init_wait, far_n, slow_rej, slow_warm, (double)off[0], (double)off[1],
+              (double)off[2], (double)SK.off[0], (double)SK.off[1], (double)SK.off[2], (double)d, (double)fwd, (double)roll, (int)M32(STATE), (double)c->race.countdown);
+    }
+  }
+  if (shake_slow && init_n > 0 && SK.on && SK.view == P.view) {
+    /* the rest place is the median of the first 12 samples after a cut, not the one sample the cut met (which can be one of the camera's outliers: the black box had a lane change at
+     * 323 km/h swing the roof camera 4 to 6 m back for 0.4 s, and every rule that took such a swing for a cut left the eye there for seconds); the view follows the camera till then */
+    /* (and the camera has to have stopped moving first: a cut to the first-person view after a rival's introduction, or at a restart, has the arcade's camera gliding from where it was
+     * to its place over a second or more, and a rest place made of the first 12 steps of that glide held the view tilted and off the road for seconds, the 10-in-a-row's next rival
+     * on the Thor. Samples that are still moving, in a restart's or an introduction's countdown, start the 12 over, 10 s at most (where the log showed the glide from the introduction last 5 s and the lock taken in its middle, 80 units behind the car): the view follows the camera
+     * itself meanwhile, as the arcade has it.) */
+    if (init_n >= 1 && init_wait < 600 && (c->race.countdown > 0.0f || M32(STATE) != 2)) { /* (a restart's or an introduction's glide takes 5 s or so and ends slowly: a tenth of a unit a step is still a move. In a race at speed the camera's own noise is as large as its moves, so a cut there takes its 12 samples as they come) */
+      const float *po = init_off[init_n - 1], *pz = init_ax[init_n - 1][2], *px = init_ax[init_n - 1][0];
+      float dd = 0;
+      for (int k = 0; k < 3; ++k) dd += (off[k] - po[k]) * (off[k] - po[k]);
+      const float fz = ax[2][0] * pz[0] + ax[2][1] * pz[1] + ax[2][2] * pz[2], fx = ax[0][0] * px[0] + ax[0][1] * px[1] + ax[0][2] * px[2]; /* (the view's direction and its roll) */
+      if (dd > 0.01f || fz < 0.99998f || fx < 0.99998f) {
+        ++init_wait;
+        init_n = 1;
+        memcpy(init_off[0], off, sizeof off), memcpy(init_ax[0], ax, sizeof ax);
+        return;
+      }
+    }
+    memcpy(init_off[init_n], off, sizeof off), memcpy(init_ax[init_n], ax, sizeof ax);
+    if (++init_n >= 12) {
+      float t[12];
+      for (int k = 0; k < 3; ++k) {
+        for (int i = 0; i < 12; ++i) t[i] = init_off[i][k];
+        for (int i = 1; i < 12; ++i) for (int j = i; j > 0 && t[j] < t[j - 1]; --j) { float u = t[j]; t[j] = t[j - 1]; t[j - 1] = u; }
+        SK.off[k] = 0.5f * (t[5] + t[6]);
+        for (int q = 0; q < 3; ++q) {
+          for (int i = 0; i < 12; ++i) t[i] = init_ax[i][q][k];
+          for (int i = 1; i < 12; ++i) for (int j = i; j > 0 && t[j] < t[j - 1]; --j) { float u = t[j]; t[j] = t[j - 1]; t[j - 1] = u; }
+          SK.ax[q][k] = 0.5f * (t[5] + t[6]);
+        }
+      }
+      init_n = 0;
+      slow_warm = 0;
+      init_wait = 0;
+    }
     return;
   }
-  const float a = shake_slow ? 0.03f : 0.1f, s = shake_tenths / 10.0f; /* (a step is 1/60 s: 0.1 of the way is a time constant of about 0.16 s) */
+  if (!SK.on || SK.view != P.view || (far && ++far_n > FAR_CUT)) {
+    SK.on = 1, SK.view = P.view, slow_rej = slow_warm = far_n = 0;
+    memcpy(SK.off, off, sizeof off), memcpy(SK.ax, ax, sizeof ax);
+    if (shake_slow) {
+      init_n = 1, init_wait = 0;
+      memcpy(init_off[0], off, sizeof off), memcpy(init_ax[0], ax, sizeof ax);
+    }
+    return;
+  }
+  if (!far) far_n = 0;
+  float a = shake_slow ? 0.02f : 0.1f; /* (a step is 1/60 s: 0.1 of the way is a time constant of about 0.16 s) */
+  float s = shake_tenths / 10.0f;
+  if (shake_slow) {
+    /* smooth motion's first-person view keeps the arcade's shake, as the 60 Hz game has it, by the CAMERA SHAKE option: the camera's moves about the lock's rest place are let through (the bumps, the
+     * engine's and the road's tremble), but not the swings of a few metres the roof camera makes now and then at speed (the black box: 2 to 6 m fore and aft for a step or a few), which
+     * are let through less the further they are and not at all past a limit */
+    const float dist = sqrtf(d);
+    s *= dist < SHAKE_PASS ? 1.0f : dist > SHAKE_STOP ? 0.0f : (SHAKE_STOP - dist) / (SHAKE_STOP - SHAKE_PASS);
+  }
+  if (shake_slow) {
+    /* smooth motion's first-person view: the eye is held on the car's body. The arcade's roof camera is not rigid on it: at the same places of a course (the spawn, a bend) it swings
+     * 2 m or more forward and back of the eye's rest place, over a few steps, which a slow filter only spreads out. So the rest place is learned (slowly, from the samples that are near it)
+     * and the samples far from it are left out; if they stay far (the view really moved) the rest place goes to them after two seconds. */
+    if (d < 25.0f && fwd > 0.998f) {
+      slow_rej = 0;
+      /* (the rest place is learned in the first 1.5 s after a cut, then it hardly moves: the arcade's camera samples carry a metre or two of noise of their own at speed, and learning
+       * from them at 2 % a step let a part of it through as a slight wobble that could be felt; 0.4 % follows the slow changes (speed, the body's pitch) and no more) */
+      a = slow_warm < 90 ? 0.06f : 0.004f;
+      ++slow_warm;
+    } else {
+      /* (a transient is left out, but the rest place does not wait and snap: the log's black box showed the roof camera sitting 0.6 to 0.7 m to one side of it for good, and the old
+       * "stay far for two seconds, then go to the sample" made the view jump that far in one step, 5 times in a 100 s run. It slides towards the sample at 0.15 units a step (9 a second):
+       * a swing of a few steps moves it a hair, a lasting move is followed in under a second) */
+      a = 0.0f;
+      ++slow_rej;
+      if (!far && slow_rej > 30) { /* (a swing of a few tenths of a second is not followed at all) */
+        const float dist = sqrtf(d), st = dist > 0.15f ? 0.15f / dist : 1.0f;
+        for (int k = 0; k < 3; ++k) SK.off[k] += (off[k] - SK.off[k]) * st;
+        for (int r = 0; r < 3; ++r)
+          for (int k = 0; k < 3; ++k) SK.ax[r][k] += (ax[r][k] - SK.ax[r][k]) * 0.01f;
+      }
+    }
+  }
   float o[3], x[3][3];
   for (int k = 0; k < 3; ++k) {
     SK.off[k] += (off[k] - SK.off[k]) * a;
@@ -994,6 +1322,7 @@ static void read_camera(car_state *c) {
   memcpy(c->cam_view, VA(P.cam), sizeof c->cam_view);
   const float *V = c->cam_view;
   for (int j = 0; j < 3; j++) c->cam_pos[j] = -(V[12] * V[4 * j] + V[13] * V[4 * j + 1] + V[14] * V[4 * j + 2]);
+  memcpy(RAWCAM, c->cam_pos, sizeof RAWCAM);
   shake_filter(c);
   c->cam_fov = MF(P.cam + 0x40);
   c->cam_near = MF(P.cam + 0x44);
@@ -1037,6 +1366,12 @@ static void read_race(car_race *r) {
   }
   P.jct_prev = r->jct_state;
   memcpy(r->jct_line, P.jct_saved, sizeof r->jct_line);
+  { /* (the versus' junction vote, yt::CBranch: its state 1 not yet, 2 crossed, 3 decided; decided early, with no vote, when the goal is at the junction) */
+    static uint32_t was;
+    uint32_t now = M32(0x9813a90u) | (uint32_t)M8(0x9813a88u) << 8; /* (the Export's addresses: CBranch's state and early flag) */
+    if (now != was && M32(0x98138f0u)) fprintf(stderr, "junction vote: state %u%s\n", now & 0xffu, now >> 8 ? " (decided early)" : "");
+    was = now;
+  }
   r->countdown = MF(P.info_race);
   r->time_left = MF(P.info_race + 4);
   r->remain = fmaxf(0.0f, MF(P.info_race + 0xc) * 0.001f);
@@ -1122,6 +1457,12 @@ static void read_race(car_race *r) {
       if (gone && lx) W8(lx + 8u, 0); /* (a machine that left: off the road for the game too, out of the ranking) */
       r->vs_on[i] = lx && i < P.vs_race && !gone;
       if (!r->vs_on[i]) continue;
+      { /* (measuring: a rival that goes off the road and on again changes the ranking and the last stretch's call with it) */
+        static int was_on[CAR_RIVALS] = { -1, -1, -1 }, flips[CAR_RIVALS];
+        int on = M8(lx + 8u) != 0;
+        if (was_on[i] >= 0 && on != was_on[i] && flips[i]++ < 40) NETLOG("versus rival %d on the road: %d -> %d (its odometer %.0f m, mine %.0f m)\n", i, was_on[i], on, (double)(MF(M32(lx + 0x240u) + 0x30u) * 0.001f), (double)(odo * 0.001f));
+        was_on[i] = on;
+      }
       float d = odo - (M8(lx + 8u) ? MF(M32(lx + 0x240u) + 0x30u) : 0.0f);
       r->vs_gap[i] = d * 0.001f;
       if (d < 0.0f) r->vs_rank++;
@@ -1194,12 +1535,120 @@ const char *car_jct_block_name(int id) {
  * other machines' share (CLxOtherGen: they drive it, it comes in their packets, this machine
  * hits it), as CSeq::GetInfoOtherCarDisp asks one then the other. */
 static void read_traffic(car_state *c) {
+  /* In a versus the other machines' share of the traffic comes in their packets, and the cars of it stand still while the packets are held up (a stall, a run of lost ones) and then
+   * jump metres to where they are, a stream of cars going stop and go. What is drawn goes on at the speed they had while they stand, and is drawn toward where they are, a quarter of the
+   * way a step, when the packets come back (the hit code is not touched: this is the picture only). MT3DX_TSMOOTH=0 turns it off, for a comparison. Display units, 0.1 m. */
+  static struct {
+    float src[2], out[2], vel[2];
+    int frozen;
+  } T[CAR_TRAFFIC];
+  static unsigned tseen, tnow; /* (the slots shown on the last step, on this one) */
+  static int jumps, shown_jumps, steps, logged, ts_on = -1;
+  static float jmax;
+  if (ts_on < 0) ts_on = getenv("MT3DX_TSMOOTH") ? atoi(getenv("MT3DX_TSMOOTH")) != 0 : 1;
   c->n_traffic = 0;
+  tnow = 0;
   for (int i = 0; P.gen && i < CAR_TRAFFIC; i++) {
     if (!(call(f_89825a8, 3, (uint32_t)(TRAFFIC_SLOT0 + i), P.disp, 0u) & 0xff)) continue;
     car_traffic *t = &c->traffic[c->n_traffic++];
     t->model = P.traffic_model[i];
     memcpy(t->body, VA(P.disp + 4), sizeof t->body);
+    if (!P.vs_race) continue;
+    const float sx = t->body[12], sz = t->body[14];
+    float ox = sx, oz = sz;
+    if (tseen >> i & 1u) {
+      const float dx = sx - T[i].src[0], dz = sz - T[i].src[1], d = sqrtf(dx * dx + dz * dz), v = sqrtf(T[i].vel[0] * T[i].vel[0] + T[i].vel[1] * T[i].vel[1]);
+      if (d > 30.0f) { /* (3 m in a step: counted, as the source's own) */
+        jumps++;
+        if (d > jmax) jmax = d;
+        if (logged++ < 80) NETLOG("versus traffic jump: slot %d moved %.1f m in one step (now %.0f %.0f)\n", i, (double)d * 0.1, (double)sx, (double)sz);
+      }
+      if (ts_on) {
+        const float cx = T[i].out[0] + T[i].vel[0], cz = T[i].out[1] + T[i].vel[1]; /* (where it is drawn, gone on by its speed) */
+        if (v > 2.0f && d < 0.15f * v && T[i].frozen < 24) { /* (it moved less than a seventh of what it does: held, not stopped; at most 0.4 s of that) */
+          ox = cx, oz = cz;
+          T[i].frozen++;
+          T[i].vel[0] *= 0.98f, T[i].vel[1] *= 0.98f;
+        } else {
+          if (!T[i].frozen && d < 4.0f * v + 20.0f) T[i].vel[0] += 0.3f * (dx - T[i].vel[0]), T[i].vel[1] += 0.3f * (dz - T[i].vel[1]); /* (its speed, as it moves ordinarily) */
+          const float ex = sx - cx, ez = sz - cz;
+          if (ex * ex + ez * ez < 150.0f * 150.0f) ox = cx + 0.25f * ex, oz = cz + 0.25f * ez; /* (past 15 m it is another car, or a stall too long to bridge: no blend) */
+          T[i].frozen = 0;
+        }
+        const float ddx = ox - T[i].out[0], ddz = oz - T[i].out[1];
+        if (sqrtf(ddx * ddx + ddz * ddz) > 30.0f) shown_jumps++;
+        t->body[12] = ox, t->body[14] = oz;
+      } else {
+        T[i].vel[0] = dx, T[i].vel[1] = dz;
+      }
+    } else {
+      T[i].vel[0] = T[i].vel[1] = 0.0f, T[i].frozen = 0;
+    }
+    T[i].src[0] = sx, T[i].src[1] = sz, T[i].out[0] = ox, T[i].out[1] = oz;
+    tnow |= 1u << i;
+  }
+  if (P.vs_race) {
+    tseen = tnow;
+    if (++steps >= 600) {
+      if (jumps || shown_jumps) NETLOG("versus traffic: %d source jumps, %d drawn jumps (over 3 m in a step) in 600 steps; the largest source jump %.1f m\n", jumps, shown_jumps, (double)jmax * 0.1);
+      steps = jumps = shown_jumps = 0, jmax = 0;
+    }
+  }
+}
+
+/* The traffic's engine sounds: what yt::COtherGen::CarReqSE (and CLxOtherGen's) hands yt::CSE::Ot_Req each frame, one yt::COtherSE a car on the road
+ * (COtherGen: its count at +0xb8, a car's flag at +0x4a6c + i, its COtherSE at +0x6b8 + i x 0x618; CLxOtherGen: +0xd58, +0xd50 + i, +0x1ec + i x 0x234).
+ * COtherSE: +0 where it is, +0xc its level, +0x10 its frequency, +0x18 its ECarType (COtherSE::Drive fills them: the port runs it). Ot_Req itself, a
+ * stub here, is snd_step's: the voices, their level by distance and their side */
+static void read_traffic_se(car_state *c) {
+  c->n_tse = 0;
+  /* (CLxOtherGen's pointer stands just before COtherGen's, in both builds: 0x9813890 / 0x9813894 in the Export) */
+  static const struct { uint32_t ptr_off, count, flag, se, stride; int key0; } GENS[2] = { { 0, 0xb8, 0x4a6c, 0x6b8, 0x618, 0 },
+                                                                                          { 4, 0xd58, 0xd50, 0x1ec, 0x234, 64 } };
+  for (int g = 0; g < 2; ++g) {
+    const uint32_t gen = M32(OTHER_GEN_PTR - GENS[g].ptr_off);
+    if (!gen) continue;
+    int n = (int)M32(gen + GENS[g].count);
+    if (n > CAR_TRAFFIC_SE) n = CAR_TRAFFIC_SE;
+    for (int i = 0; i < n && c->n_tse < 2 * CAR_TRAFFIC_SE; ++i) {
+      if (!M8(gen + GENS[g].flag + (uint32_t)i)) continue;
+      const uint32_t s = gen + GENS[g].se + (uint32_t)i * GENS[g].stride;
+      c->tse[c->n_tse].key = GENS[g].key0 + i;
+      for (int k = 0; k < 3; ++k) c->tse[c->n_tse].pos[k] = MF(s + 4u * (uint32_t)k);
+      c->tse[c->n_tse].vol = MF(s + 0xc);
+      c->tse[c->n_tse].hz = MF(s + 0x10);
+      c->tse[c->n_tse].type = (int)M32(s + 0x18);
+      c->n_tse++;
+    }
+  }
+}
+
+/* The oncoming lane's cars (nsCarDispManager::clOnComerCarManager::update, 0x89778d0): each id 0..5 CSeq::GetInfoOnComerDisp says is shown, its
+ * model placed by the matrix it gives (SInfoOnComerDisp is that matrix, COnComerManager::GetInfoDisp's ConvMat). MT3DX_ONCOMER=0: none, for a comparison. */
+static void read_oncomer(car_state *c) {
+  static int on = -1;
+  if (on < 0) on = getenv("MT3DX_ONCOMER") ? atoi(getenv("MT3DX_ONCOMER")) != 0 : 1;
+  c->n_oncomer = 0;
+  for (uint32_t id = 0; on && id < CAR_ONCOMER; ++id) { /* (CSeq::GetInfoOnComerDisp looks for its manager itself: a course without the lane has none) */
+    if (!(call(f_8982630, 2, id, P.disp) & 0xff)) continue;
+    car_traffic *t = &c->oncomer[c->n_oncomer++];
+    t->model = P.oncomer_model[id], t->id = (int)id;
+    memcpy(t->body, VA(P.disp), sizeof t->body);
+    const float dx = t->body[12] - c->body[12], dy = t->body[13] - c->body[13], dz = t->body[14] - c->body[14];
+    t->lamp = oncomer_lamp(id, sqrtf(dx * dx + dy * dy + dz * dz));
+  }
+  { /* MT3DX_ONCDBG=1: how many there are and the nearest, when the count changes (t: the clock since the program started, as MT3DX_SHOT's) */
+    static int logged = -1, dbg = -1;
+    if (dbg < 0) dbg = getenv("MT3DX_ONCDBG") != NULL;
+    if (dbg && c->n_oncomer != logged) {
+      float best = 1e9f, along = 0.0f; /* (the nearest one, m, and how far it is along the car's z axis) */
+      for (int i = 0; i < c->n_oncomer; ++i) {
+        const float dx = c->oncomer[i].body[12] - c->body[12], dz = c->oncomer[i].body[14] - c->body[14], d = sqrtf(dx * dx + dz * dz) * 0.1f;
+        if (d < best) best = d, along = (dx * c->body[8] + dz * c->body[10]) * 0.1f;
+      }
+      logged = c->n_oncomer;
+      fprintf(stderr, "oncoming: t %.2f %d cars, the nearest %.0f m (%.0f m along the car's z)\n", (double)clock() / CLOCKS_PER_SEC, logged, (double)best, (double)along);
+    }
   }
 }
 
@@ -1216,6 +1665,28 @@ static void read_rival(car_state *c) {
       c->rival_brake[i] = M8(P.disp + 0x144);
       c->rival_spot[i] = M8(P.disp + 0x146) == 1;
       if (P.vs_race && i < P.vs_n) c->rival_spot[i] = !net_flash_of(P.vs[i].pcb); /* (a machine's own headlights as it sends them: the rival code shows them always) */
+      if (P.vs_race && i < P.vs_n) { /* (measuring: the shown car's step against the last one's: a jerk of more than 0.6 m is a jump the player sees) */
+        static float rp_[CAR_RIVALS][3], rd_[CAR_RIVALS][3];
+        static int rok[CAR_RIVALS], rlog_, rjumps[CAR_RIVALS], rsteps, rtotal;
+        static float rmax[CAR_RIVALS];
+        const float *b = c->rival_body[i];
+        float d[3] = { b[12] - rp_[i][0], 0.0f, b[14] - rp_[i][2] };
+        if (rok[i] == 2) {
+          float jx = d[0] - rd_[i][0], jz = d[2] - rd_[i][2], j = sqrtf(jx * jx + jz * jz);
+          if (j > 5.0f && rtotal > 900) {
+            rjumps[i]++;
+            if (j > rmax[i]) rmax[i] = j;
+            if (rlog_++ < 100) NETLOG("versus rival jump: pcb %d jerked %.2f m in one step (step %.2f, was %.2f)\n", P.vs[i].pcb, (double)j * 0.1, (double)sqrtf(d[0] * d[0] + d[2] * d[2]) * 0.1, (double)sqrtf(rd_[i][0] * rd_[i][0] + rd_[i][2] * rd_[i][2]));
+          }
+        }
+        rd_[i][0] = d[0], rd_[i][2] = d[2], rp_[i][0] = b[12], rp_[i][2] = b[14];
+        if (rok[i] < 2) rok[i]++;
+        if (i == 0 && (rtotal++, ++rsteps >= 600)) {
+          for (int k = 0; k < CAR_RIVALS; ++k)
+            if (rjumps[k]) NETLOG("versus rival: slot %d: %d jerks over 600 steps, the largest %.2f m\n", k, rjumps[k], (double)rmax[k] * 0.1);
+          memset(rjumps, 0, sizeof rjumps), memset(rmax, 0, sizeof rmax), rsteps = 0;
+        }
+      }
     }
   }
 }
@@ -1237,6 +1708,7 @@ float car_movie_start(car_state *c, int id, const car_spec *player, const car_ri
   car_set_rivals(rivals, n);
   rc_on_hook = on_hook;
   rc_on_other_setup = on_other_setup;
+  rc_on_oncomer_setup = on_oncomer_setup;
   P.ten_stage = 0;
   uint32_t rival_type[CAR_RIVALS] = { 0 };
   for (int i = 0; i < P.n_rival; ++i) rival_type[i] = P.rival[i].type;
@@ -1294,7 +1766,7 @@ int car_movie_update(car_state *c, float frame) {
       c->rival_spot[i - 1] = M8(P.disp + 0x146) == 1;
     }
   }
-  c->n_traffic = 0;
+  c->n_traffic = 0, c->n_oncomer = 0;
   return shown;
 }
 
@@ -1370,7 +1842,7 @@ void car_reset(car_state *c) {
   if (!P.ready) return;
   c->vel_ok = 0; /* (the warp is no hit) */
   uint32_t slit = P.m + 0x7b4u;
-  float odo = MF(slit + 0x1bc), speed = fminf(fmaxf(c->speed * 1000.0f, 0.0f), WARP_SPEED);
+  float odo = MF(slit + 0x1bc), speed = fminf(fmaxf(c->speed * 1000.0f, 0.0f), getenv("MT3DX_WARPKEEP") ? 1e9f : WARP_SPEED); /* (MT3DX_WARPKEEP: the car's own speed, as a cutscene's restart keeps it) */
   call(f_89c50c0, 4, P.first_pt, slit, fbits(odo), M32(START_OFS + 4));
   call(f_89ba05c, 3, P.m, P.first_pt, fbits(speed));
   if (P.manual) { /* the lever to the gear SetFirstPos chose (CTransmission::SetFirst) */
@@ -1393,6 +1865,8 @@ static void first_frame(car_state *c) {
   read_camera(c);
   read_jct_blocks(c);
   read_traffic(c);
+  read_traffic_se(c);
+  read_oncomer(c);
   read_rival(c);
 #ifdef WMMT_EGL
   if (getenv("WMMT_TA_GOAL")) { /* test: the checkpoints and the goal (car_start) within this many m */
@@ -1403,6 +1877,12 @@ static void first_frame(car_state *c) {
   }
   if (getenv("WMMT_TA_TIME")) WF(RCA(9802a6c), (float)atof(getenv("WMMT_TA_TIME"))); /* test: the time to start with */
 #endif
+  if (vs_time_km > 13) { /* a versus' time: the arcade's 360 s are for its 13 km (a 20 km race at full pace ran out); the same pace for the km chosen */
+    const float t = 360.0f * vs_time_km / 13.0f;
+    WF(RCA(9802a6c), t);
+    fprintf(stderr, "versus: %d km, the time to start with %.0f s (the arcade's 360 is for 13)\n", (int)vs_time_km, (double)t);
+  }
+  if (timer_off) WF(RCA(9802a6c), 999.0f), fprintf(stderr, "race: TIME LIMIT off: the time held at 999\n");
   read_race(&c->race);
   c->manual = P.manual;
   c->gear = P.manual ? 2 : 1;
@@ -1556,7 +2036,7 @@ void car_update(car_state *c, const car_input *in) {
   }
   WF(P.gin, c->steer);
 #ifdef WMMT_EGL
-  if (getenv("WMMT_PILOT")) { /* test: the arcade's own pilot (CMcPilot) steers, flat out */
+  if (getenv("WMMT_PILOT") || AUTOP) { /* test: the arcade's own pilot (CMcPilot) steers, flat out (and in a paused versus race) */
     uint32_t pilot = M32(RCA(98028dc));
     W32(pilot, M32(RCA(9802924)));
     W32(pilot + 4, M32(RCA(9802928)));
@@ -1570,15 +2050,18 @@ void car_update(car_state *c, const car_input *in) {
     if (getenv("WMMT_PILOT_BIAS")) WF(P.gin, MF(P.gin) + (float)atof(getenv("WMMT_PILOT_BIAS"))); /* test: a steady steering offset, to hug a lane */
   }
 #endif
-  WF(P.gin + 4, in->throttle);
-  WF(P.gin + 8, in->brake);
+  if (AUTOP) WF(P.gin + 4, c->speed < AUTOP_V ? 1.0f : 0.0f), WF(P.gin + 8, 0.0f); /* (held at the speed it had) */
+  else WF(P.gin + 4, in->throttle), WF(P.gin + 8, in->brake);
   W32(P.gin + 0x14, P.manual ? (uint32_t)P.lever : 0xffffffffu);
   /* the arcade frame: the traffic's AI and life, the car, what everything hit, the
    * checkpoints and the time, the sounds' cues */
   call(f_8983f64, 1, P.gin_ptr);
+  /* GAME OPTIONS > TIME LIMIT off (a versus: the host's): the time left held at 999 after each frame, so it reads 999 and never runs out */
+  if (timer_off) WF(RCA(9802a6c), 999.0f);
   /* the headlights' flash: the machine's +0x3b5 (clCarDisp's spot light and flares are on while it is 0; the packet's byte 0x41 is its inverse) is cleared inside the arcade
    * frame, so it is set after it, for the packet (lx_record) and the display (read_body) of this step */
-  if (P.vs_race) W8(P.m + 0x3b5u, in->flash ? 1u : 0u), net_set_flash(in->flash);
+  W8(P.m + 0x3b5u, in->flash ? 1u : 0u); /* (any race: read_body's display of this step shows it) */
+  if (P.vs_race) net_set_flash(in->flash);
   if (P.vs_race) lx_record();
 
   float prev[3] = { c->pos[0], c->pos[1], c->pos[2] };
@@ -1587,7 +2070,10 @@ void car_update(car_state *c, const car_input *in) {
   read_camera(c);
   read_jct_blocks(c);
   read_traffic(c);
+  read_traffic_se(c);
+  read_oncomer(c);
   read_rival(c);
+  rival_impacts(c);
   read_race(&c->race);
   read_se(&c->se);
   c->camfx[0] = MF(P.m + 0xb60 + 8), c->camfx[1] = MF(P.m + 0xb60 + 0xc);
@@ -1596,6 +2082,7 @@ void car_update(car_state *c, const car_input *in) {
   float v[3] = { (c->pos[0] - prev[0]) * 6.0f, (c->pos[1] - prev[1]) * 6.0f, (c->pos[2] - prev[2]) * 6.0f };
   const float *M = c->body;
   c->speed = v[0] * M[8] + v[1] * M[9] + v[2] * M[10];
+  autop_speed = c->speed;
   float lateral = v[0] * M[0] + v[1] * M[1] + v[2] * M[2];
 
   c->rpm = MF(P.m + M_ENGINE + 8) * (60.0f / 6.2831853f);
@@ -1614,8 +2101,57 @@ void car_update(car_state *c, const car_input *in) {
    * driver's lever, the port's own, is still where it was, 5th): the lever's gear is the one that is in once the race runs, so it is the one shown
    * (the display dropped to 2 and jumped back at the start, issue 11) */
   if (P.manual && c->race.countdown > 0.0f && P.lever >= 0 && P.lever != gear - 1) gear = P.lever + 1;
-  if (gear != c->gear && c->gear) c->shift_event = gear > c->gear ? 1 : -1;
+  { /* A cutscene that goes on at the car's speed puts the car back at its first point (CMachine::SetFirstPos), and CTransmission::SetFirst picks the rolling start's gear
+     * for it, 2nd, at whatever speed the car has: the engine over-revs in a "money shift" and the gear shown drops from 4th to 2nd (issue 41). A fall of two gears or more in
+     * one step at a speed that is kept, not a shift the driver asked for (the manual's lever below the new gear, no gear key pressed; the automatic does not skip gears
+     * by itself), is that: the gear it was in is put back. */
+    const int prev_gear = c->gear;
+    if (prev_gear >= 3 && c->race.play_state == 2 && c->race.countdown <= 0.0f && !GK.active && prev_gear - gear >= 2 && fabsf(prev_speed) > 10.0f && fabsf(c->speed) > 0.9f * fabsf(prev_speed) &&
+        (!P.manual || (!in->gear && !in->shift_down && gear - 1 != P.lever))) {
+      fprintf(stderr, "gear: fell from %d to %d in one step at %.0f km/h with no shift asked for (a cutscene's restart): put back\n", prev_gear, gear, (double)fabsf(c->speed) * 3.6);
+      W32(P.m + M_ENGINE + 0x3c, (uint32_t)prev_gear);
+      gear = prev_gear;
+      if (P.manual) P.lever = prev_gear - 1 > P.top_lever ? P.top_lever : prev_gear - 1;
+    }
+  }
+  { /* the gear kept through a restart (see GK) */
+    const int running = c->race.play_state == 2 && c->race.countdown <= 0.0f;
+    if (CARRY && CARRY_LIVE) { /* the story's second race: the gear the first one ended in, from the first step, whether or not a countdown runs */
+      if (gear != CARRY) {
+        fprintf(stderr, "gear: a story select's next race starts in %d, the first one ended in %d (the countdown %.1f, play state %d): keeping %d\n", gear, CARRY, (double)c->race.countdown, c->race.play_state, CARRY);
+        W32(P.m + M_ENGINE + 0x3c, (uint32_t)CARRY), gear = CARRY;
+        if (P.manual) P.lever = CARRY - 1 > P.top_lever ? P.top_lever : CARRY - 1;
+      }
+    }
+    if (running) GK.running = 1, GK.keep = gear, GK.active = 0, GK.forced = 0, GK.spd = fabsf(c->speed), CARRY = CARRY_LIVE ? 0 : CARRY;
+    else if (GK.running && c->race.countdown > 0.0f && c->race.play_state <= 2 && GK.keep >= 1) {
+      GK.running = 0, GK.active = 1, GK.forced = 0;
+      fprintf(stderr, "gear: the race went back to a countdown in gear %d (the engine's now %d, the lever %d): keeping %d\n", GK.keep, gear, P.lever + 1, GK.keep);
+    }
+    /* A cutscene's restart goes on at the car's speed, so the gear it was in is still the right one; the 10-in-a-row's restart after a beaten rival is a rolling start at a
+     * speed of its own, where the arcade's 2nd is the right gear and a kept 5th is money-shifted down at the lights (a car that slows a great deal). A car that is well
+     * under the speed it had is that one: the arcade's gear goes back in. */
+    if (GK.active && c->race.countdown > 0.0f && GK.spd > 15.0f && fabsf(c->speed) < 0.6f * GK.spd) {
+      fprintf(stderr, "gear: not kept: the restart's speed %.0f km/h is well under the %.0f it had (a rolling start): the arcade's %d stays\n", (double)fabsf(c->speed) * 3.6, (double)GK.spd * 3.6, GK.forced ? GK.orig : gear);
+      if (GK.forced && GK.orig >= 1) W32(P.m + M_ENGINE + 0x3c, (uint32_t)GK.orig), gear = GK.orig;
+      GK.active = 0, GK.keep = 0;
+    }
+    if (GK.active) {
+      if (c->race.countdown > 0.0f) {
+        if (!GK.forced) GK.orig = (int)M32(P.m + M_ENGINE + 0x3c), GK.forced = 1;
+        if (gear != GK.keep) W32(P.m + M_ENGINE + 0x3c, (uint32_t)GK.keep), gear = GK.keep;
+        if (P.manual) P.lever = GK.keep - 1 > P.top_lever ? P.top_lever : GK.keep - 1;
+      } else {
+        GK.active = 0;
+      }
+    }
+  }
+  if (gear != c->gear && c->gear) {
+    c->shift_event = gear > c->gear ? 1 : -1;
+    if (getenv("MT3DX_LOG")) fprintf(stderr, "gear: %d -> %d at %.0f km/h (lever %d, play state %d)\n", c->gear, gear, (double)fabsf(c->speed) * 3.6, P.lever + 1, c->race.play_state);
+  }
   c->gear = gear;
+  bb_step(c);
 
   /* effect cues: squeal from sideways speed, impact from a sudden loss of speed */
   float squeal = fminf(1.0f, fmaxf(0.0f, (fabsf(lateral) - 1.5f) / 5.0f));

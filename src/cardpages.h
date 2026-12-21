@@ -7,9 +7,10 @@ enum { CP_REG, CP_STORY, CP_GHOST, CP_GHOST_REC, CP_TEN, CP_VS, CP_TA, CP_N };
 
 static const int CP_TITLE[CP_N] = { JID(0x1db2), JID(0x1db3), JID(0x1db4), JID(0x1db5), JID(0x1db6), JID(0x1db7), JID(0x1db8) };
 
-/* the top bar's "Card data confirmed (n/7)" of page k (menu_extra.bin's titles 9 .. 15 after EX_TITLE_BASE 110100; the arcade's "(n/9)" without them) */
+/* the top bar's "Card data confirmed (n/5)" of page k (menu_extra.bin's titles 9 .. 15 after EX_TITLE_BASE, wherever ex_at finds it; the
+ * arcade's "(n/9)" without them. Issue 55: this one still asked for 110100 after the titles moved to 116100, so pages 2 on showed "(n/9)") */
 static int cp_title_sprite(int k) {
-  int s = anm_sprite(110100 + 9 + k);
+  int s = anm_sprite(ex_at(110100) + 9 + k);
   return s >= 0 ? s : anm_sprite(CP_TITLE[k]);
 }
 

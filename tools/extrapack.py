@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import headline  # noqa: E402
 import vsdiscs  # noqa: E402
 
-EX_DISC_BASE, EX_TITLE_BASE, OPTION_TEXT_BASE, NAME_GLYPH1_BASE = 110000, 110100, 101900, 108100
+EX_DISC_BASE, EX_TITLE_BASE, OPTION_TEXT_BASE, NAME_GLYPH1_BASE = 116000, 116100, 101900, 108100  # (EX_DISC and EX_TITLE were 110000 and 110100: the Japan build's title glyphs, TITLE_GLYPH1_BASE + k up to 1573, covered them, and the titles' キ and グ drew as the red C and S of an English picture, issue 38; src/menu.c ex_at takes either)
 # main menu, settings, tuning option (menu.c draw_selmenu TEXT[][])
 DISCS = ["Play", "Settings", "Exit", "Game", "Controls", "Sound", "Stock", "Hell's\nTuning",
          # the mode select (8..10), the car's settings (11..14) and the delete question (15, 16)
@@ -37,7 +37,7 @@ DISCS = ["Play", "Settings", "Exit", "Game", "Controls", "Sound", "Stock", "Hell
 TITLES = ["Please select an option", "Settings", "Select your starting point", "Select transmission", "Please select an option", "Car settings",
           "Delete this car?", "Customize", "Select game mode"]
 CLASS_BASE = 107200  # (menu.c CARD_CLASS; CARD_CLASSP is 100 on)
-TEN_BGM_BASE = 110200  # (the 10 out run's soundtracks' names, menu.c EX_TENBGM)
+TEN_BGM_BASE = 116200  # (the 10 out run's soundtracks' names, menu.c EX_TENBGM)
 OPTION_TITLE_ID = OPTION_TEXT_BASE + 10
 OPTION_TITLE = "Game options"
 SS = vsdiscs.SS
@@ -194,6 +194,7 @@ EXTRA_ANIMS = [
     # the race's route choice (clJunctionSelectConsole) and the last stretch's call (clFinishConsole)
     "cons_g_bunki_select", "cons_g_bunki_mes_select", "cons_g_bunki_mes_next", "cons_g_bunki_flash",
     "cons_g_last_000m", "cons_g_last_tonikaku", "cons_g_last_saigo", "cons_g_last_hasire", "cons_g_last_nokori",
+    "cons_g__flash_orvis",  # (the speed camera's flash in a Time Attack: clOrvis, its anime 0x23, played at clOrvis::awake)
     "menu_g_bottombar_bb_gd", "menu_g_bottombar_bb_hs_gd", "menu_g_bottombar_bp_gc", "menu_g_bottombar_bp_gc_vk_hs", "menu_g_bottombar_bp_gc_vs",
     "menu_g_bottombar_gc", "menu_g_bottombar_gd", "menu_g_bottombar_hc_gd", "menu_g_bottombar_hs_bb_gd", "menu_g_bottombar_hs_bb_gd_sc",
     "menu_g_bottombar_hs_bc_gd", "menu_g_bottombar_hs_bc_gd2", "menu_g_bottombar_hs_gd", "menu_g_bottombar_vp_gc_bk_hs",
@@ -212,7 +213,8 @@ EXTRA_ANIMS = [
     "menu_g_cardcheck_8_sel_password",
 ]
 # sprites to take whole from the arcade (over menu.bin's: the card check's title with its page number, which menu.bin has without)
-EXTRA_WHOLE = [0x1DB2 + k for k in range(7)] + [1385, 2005, 2006, 3346, 3347, 3348, 3350]  # (+ the route console walls: divergence_frame, _arrow01, _arrow02; the ranking plates' class letters A, B, C, S)  # (the arcade's JP ids: sprids.J gives the build's)
+# (950: menu_p_yn_waku, the black disc the pause menu's grey EXIT is made of)
+EXTRA_WHOLE = [0x1DB2 + k for k in range(7)] + [1385, 2005, 2006, 3346, 3347, 3348, 3350, 950]  # (+ the route console walls: divergence_frame, _arrow01, _arrow02; the ranking plates' class letters A, B, C, S)  # (the arcade's JP ids: sprids.J gives the build's)
 # sprites the card pages draw themselves, by picture name (taken whole): the page 5 graph and other single pictures
 EXTRA_NAMED = ["menu_p_card_8_sound_1_1", "menu_p_card_8_sound_2_1", "menu_p_card_8_sound_3_2",  # (the Meter & BGM's sound logos lit: the selected one)
                "menu_p_yn_waku_blue", "menu_p_yn_waku_red", "menu_p_yn_waku_backlight_blue", "menu_p_yn_waku_backlight_red", "menu_p_yn_waku_light_blue",
@@ -302,8 +304,41 @@ def pack_anims(mp, elf, names, root, have):
 
 
 UV_BASE = 102000  # (menupack.py: the UV table's cell n)
+PAUSE_TEXT_BASE = 123010  # (src/menu.c T_PAUSE_WORD + k: the pause menu's CONTINUE, RESTART, EXIT)
+PAUSE_WORDS = ("CONTINUE", "RESTART", "EXIT")
+PAUSE_WORD_SCALE = {"EXIT": 1.25}  # (the short word a little bigger than the size the three share)
+PAUSE_TITLE_ID = 123013  # (src/menu.c T_PAUSE_TITLE: "Paused" over the pause menu, 160 x 32, in the top bar titles' look)
+PAUSE_TITLE = "Paused"
 QMARK_ID = 123000  # (src/menu.c T_QMARK: the Special Vehicles button's logo)
 BLACKREF_ID = 123001  # (src/menu.c T_BLACKREF: the display options' reference picture, tools/media/black_level_ref.jpg)
+
+
+def pause_word(text, font_path, fit=PAUSE_WORDS):
+    """a word on the pause menu's discs, as the arcade's YES and NO (menu_p_yn_continue_yes / _no: 256 x 256, white letters with a thin
+    dark grey edge, centred at (128, 128), 64 px high at most), narrowed to 176 px across to stay inside the disc"""
+    from PIL import ImageFont
+    s = 4
+    size = 88 * s
+    while True:
+        f = ImageFont.truetype(font_path, size)
+        bbs = [ImageDraw.Draw(Image.new("L", (8, 8))).textbbox((0, 0), w, font=f) for w in fit]  # (one size for all three: the longest's)
+        if all(b[2] - b[0] <= 176 * s and b[3] - b[1] <= 64 * s for b in bbs) or size <= 20 * s:
+            break
+        size -= s
+    if PAUSE_WORD_SCALE.get(text, 1.0) != 1.0:  # (bigger, still within 176 x 64)
+        size = int(size * PAUSE_WORD_SCALE[text])
+        while True:
+            f = ImageFont.truetype(font_path, size)
+            b = ImageDraw.Draw(Image.new("L", (8, 8))).textbbox((0, 0), text, font=f)
+            if (b[2] - b[0] <= 176 * s and b[3] - b[1] <= 64 * s) or size <= 20 * s:
+                break
+            size -= s
+    bb = ImageDraw.Draw(Image.new("L", (8, 8))).textbbox((0, 0), text, font=f)
+    big = Image.new("RGBA", (256 * s, 256 * s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(big)
+    d.text((128 * s - (bb[0] + bb[2]) // 2, 128 * s - (bb[1] + bb[3]) // 2), text, font=f, fill=(255, 255, 255, 255), stroke_width=int(1.5 * s),
+           stroke_fill=(70, 62, 50, 255))
+    return big.resize((256, 256), Image.LANCZOS)
 
 
 def qmark():
@@ -311,7 +346,7 @@ def qmark():
     from PIL import ImageFont, ImageChops, ImageFilter
     s = 4
     from sysdeps import find_font
-    font = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf", "arialbd.ttf", "LiberationSans-Bold.ttf"), 100 * s)
+    font = ImageFont.truetype(find_font("DejaVuSans-Bold.ttf", "arialbd.ttf", "Arial Bold.ttf", "LiberationSans-Bold.ttf"), 100 * s)
     mask = Image.new("L", (128 * s, 128 * s), 0)
     d = ImageDraw.Draw(mask)
     bb = d.textbbox((0, 0), "?", font=font)
@@ -341,8 +376,8 @@ def main():
     sprites = [(EX_DISC_BASE + k, disc(tg, k, t, font)) for k, t in enumerate(DISCS)]
     sprites += [(EX_TITLE_BASE + k, headline.render_title_sprite(t)) for k, t in enumerate(TITLES)]
     sprites.append((OPTION_TITLE_ID, headline.render_title_sprite(OPTION_TITLE)))
-    # the top bars of the port's own screens (menu.c draw_title_bar: 0 key bindings, 1 volume, 2 meter and BGM, 3 HUD options, 4 information, 5 debug options, 6 vibration, 7 display options, 8 network options, 9 graphics)
-    sprites += [(EX_TITLE_BASE + 20 + k, headline.render_title_sprite(t)) for k, t in enumerate(("Key bindings", "Volume", "Meter & BGM", "HUD options", "Information", "Debug options", "Vibration", "Display options", "Network options", "Graphics"))]
+    # the top bars of the port's own screens (menu.c draw_title_bar: 0 key bindings, 1 volume, 2 meter and BGM, 3 HUD options, 4 information, 5 debug options, 6 vibration, 7 display options, 8 network options, 9 graphics, 10 gameplay: a data folder from before it has none, and the page has its name in letters)
+    sprites += [(EX_TITLE_BASE + 20 + k, headline.render_title_sprite(t)) for k, t in enumerate(("Key bindings", "Volume", "Meter & BGM", "HUD options", "Information", "Debug options", "Vibration", "Display options", "Network options", "Graphics", "Gameplay"))]
     # the card check's pages ("Card data confirmed (n/5)": the arcade's nine, less the settings pages the discs replaced and the two ghost battle pages, hidden; the ids are the seven pages', the ghosts' unused)
     page_no = [1, 2, 0, 0, 3, 4, 5]
     sprites += [(EX_TITLE_BASE + 9 + k, headline.render_title_sprite("Card data confirmed (%d/5)" % page_no[k])) for k in range(7)]
@@ -351,6 +386,8 @@ def main():
     names = mp.sprite_names(elf)
     sprites += registration_labels(elf, names, root)
     sprites.append((QMARK_ID, qmark()))
+    sprites += [(PAUSE_TEXT_BASE + k, pause_word(w, font)) for k, w in enumerate(PAUSE_WORDS)]
+    sprites.append((PAUSE_TITLE_ID, headline.render_title_centred(PAUSE_TITLE, 160, 32, 24)))
     sprites.append((BLACKREF_ID, Image.open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "media", "black_level_ref.jpg")).convert("RGBA")))
     # the 10 out run's five soundtracks' names for the BGM select (the table's titles of their first loops, in app.c's TEN_LOOP order d, e, a, b, c),
     # in font 0 as the select's other names
